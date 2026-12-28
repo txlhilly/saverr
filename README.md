@@ -10,7 +10,7 @@ cp .env.example .env        # optional: set SAVERR_USER / SAVERR_PASSWORD, PUID 
 docker compose up -d --build
 ```
 
-Open <http://localhost:8080>, click the gear icon, then:
+Open <http://localhost:9393>, click the gear icon, then:
 
 1. **Link with Plex**: opens plex.tv, you approve, done. No password is typed into Saverr. (Or paste an account token under "Use a token instead".)
 2. **List Servers**, pick one, **Use**. (Or enter `host:port` manually.)
@@ -24,7 +24,7 @@ Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DO
 
 | Variable | Default | Purpose |
 |---|---|---|
-| `SAVERR_PORT` / `SAVERR_BIND` | `8080` / `0.0.0.0` | Listen address |
+| `SAVERR_PORT` / `SAVERR_BIND` | `9393` / `0.0.0.0` | Listen address |
 | `SAVERR_CONFIG_DIR` | `/config` | `settings.json` (holds Plex tokens, mode 0600) and `saverrLog.txt` |
 | `SAVERR_DOWNLOAD_DIR` | `/downloads` | Where files are saved |
 | `SAVERR_USER` + `SAVERR_PASSWORD` | unset | Enables HTTP Basic login for the whole UI. Set both or neither |
@@ -40,7 +40,7 @@ Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DO
 | WinForms window, 3 radio buttons, combo boxes | Web UI with the same flow: Movies / TV Shows / Artists, search, results, Season/Episode or Album/Track, info panel, thumbnail |
 | Base64 images embedded in the script | Real files in `static/img/` (`plex-logo.png`, `loading.png`, `settings.png`, `favicon.ico`), extracted unchanged from the original |
 | Search by first letter, strip leading "The"/"A" | Same, plus digits (`#` index) and a full-scan fallback |
-| "All episodes" / "All Albums" / "All" / "All Tracks" bulk downloads | Same, same folder layout: `Show/Season N/file`, `Artist/Album/file`; single items go to the root |
+| "All Seasons" (Plex's "All episodes") / "All Episodes" / "All Albums" / "All Tracks" bulk downloads | Same, same folder layout: `Show/Season N/file`, `Artist/Album/file`; single items go to the root |
 | Skip files that already exist in bulk jobs | Same, and the UI reports how many were skipped |
 | Windows BITS transfer, pause/resume/cancel, ETA | Built-in downloader: real pause/resume via HTTP `Range`, cancel deletes partial files and keeps finished ones, progress, speed, ETA, empty-folder cleanup |
 | 30 s timeout waiting for a download to start; 404 message | Same (plus a 60 s stall timeout) |

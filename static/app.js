@@ -176,7 +176,7 @@ async function onResultChange() {
     S.parents = data.items;
     const opts = S.parents.map((p, i) => ({ label: p.title, value: String(i) }));
     if (S.parents.length >= 2) {
-      opts.unshift({ label: S.type === 'show' ? 'All episodes' : 'All Albums', value: 'all' });
+      opts.unshift({ label: S.type === 'show' ? 'All Seasons' : 'All Albums', value: 'all' });
     }
     setOptions($('seasons'), opts, S.parents.length >= 2 ? 1 : 0);
     await onParentChange();
@@ -192,7 +192,7 @@ async function onParentChange() {
   const isShow = S.type === 'show';
   S.children = [];
   if (v === 'all') {
-    setOptions($('episodes'), [{ label: isShow ? 'All' : 'All Tracks', value: 'all' }]);
+    setOptions($('episodes'), [{ label: isShow ? 'All Episodes' : 'All Tracks', value: 'all' }]);
     showInfo({
       title: isShow ? 'Download All Episodes from All Seasons' : 'Download All Albums',
       summary: `Notice: This may take a very long time depending on number of ${isShow ? 'seasons/episodes' : 'albums/tracks'}.`,
@@ -211,8 +211,17 @@ async function onParentChange() {
       label: isShow ? `${c.index ?? i + 1} - ${c.title}` : c.title,
       value: String(i),
     }));
-    if (S.children.length >= 2) opts.push({ label: isShow ? 'All' : 'All Tracks', value: 'all' });
-    setOptions($('episodes'), opts);
+    let preselect = 0;
+    if (S.children.length >= 2) {
+      if (isShow) {
+        // TV: "All Episodes" first, but the first real episode stays the default (like Season).
+        opts.unshift({ label: 'All Episodes', value: 'all' });
+        preselect = 1;
+      } else {
+        opts.push({ label: 'All Tracks', value: 'all' });
+      }
+    }
+    setOptions($('episodes'), opts, preselect);
     $('thumb').hidden = !item.has_thumb;
     onChildChange();
   } catch (e) {

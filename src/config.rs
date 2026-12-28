@@ -29,7 +29,7 @@ impl AppConfig {
             .parse()
             .context("SAVERR_BIND must be an IP address")?;
         let port: u16 = env_nonempty("SAVERR_PORT")
-            .unwrap_or_else(|| "8080".into())
+            .unwrap_or_else(|| "9393".into())
             .parse()
             .context("SAVERR_PORT must be a port number")?;
 

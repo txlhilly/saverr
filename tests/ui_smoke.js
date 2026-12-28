@@ -54,16 +54,18 @@ async function until(fn, ms = 15000) {
   $('search').value = 'breaking bad'; click('btn-search');
   check(await until(() => $('seasons').options.length > 0 && $('episodes').options.length > 0), 'seasons and episodes populated');
   const seasons = [...$('seasons').options].map((o) => o.text);
-  check(seasons.join('|') === 'All episodes|Season 1|Season 2', 'seasons: ' + seasons.join(' | '));
+  check(seasons.join('|') === 'All Seasons|Season 1|Season 2', 'seasons: ' + seasons.join(' | '));
   check($('seasons').selectedIndex === 1, 'first real season preselected (like the original)');
   const eps = [...$('episodes').options].map((o) => o.text);
-  check(eps.join('|') === '1 - Pilot|2 - Cat\'s in the Bag...|All', 'episodes incl. All: ' + eps.join(' | '));
+  check(eps.join('|') === 'All Episodes|1 - Pilot|2 - Cat\'s in the Bag...', 'episodes with All Episodes first: ' + eps.join(' | '));
+  check($('episodes').selectedIndex === 1 && $('media-title').textContent === 'Pilot', 'first real episode is the default');
   $('episodes').value = 'all'; change('episodes');
   check(/Download All Episodes from Season 1/.test($('media-title').textContent), 'All-episodes notice: ' + $('media-title').textContent);
   click('btn-download');
   check(await until(() => /Download Completed|already existed|Completed: 2 of 2/.test($('dl-title').textContent)), 'season download completes: ' + $('dl-title').textContent);
   $('seasons').value = 'all'; change('seasons');
   check(await until(() => /All Seasons/.test($('media-title').textContent)), 'All seasons notice shown');
+  check([...$('episodes').options].map((o) => o.text).join('|') === 'All Episodes', 'All Seasons -> Episode shows "All Episodes"');
   check(!$('btn-download').disabled, 'download enabled for all seasons');
 
   console.log('[music]');
