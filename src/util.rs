@@ -57,6 +57,36 @@ pub fn is_valid_part_key(key: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'%' | b'~' | b'+' | b' '))
 }
 
+/// Validate a user-entered download folder and return it relative to `root` ("" = root itself).
+/// Accepts either a path inside `root` (`/downloads/movies`) or a relative one (`movies`, `a/b`).
+/// Anything that could leave `root` (`..`, other absolute paths, control characters) is rejected.
+pub fn normalize_subdir(root: &std::path::Path, input: &str) -> Result<String, String> {
+    use std::path::Component;
+    let input = input.trim();
+    if input.is_empty() {
+        return Ok(String::new());
+    }
+    if input.chars().any(|c| c.is_control()) {
+        return Err("Folder contains invalid characters".into());
+    }
+    let p = std::path::Path::new(input);
+    let rel = if p.is_absolute() {
+        p.strip_prefix(root)
+            .map_err(|_| format!("Folder must be inside {}", root.display()))?
+    } else {
+        p
+    };
+    let mut parts: Vec<String> = Vec::new();
+    for c in rel.components() {
+        match c {
+            Component::Normal(s) => parts.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err("Folder cannot contain '..' or leave the download folder".into()),
+        }
+    }
+    Ok(parts.join("/"))
+}
+
 /// Human readable size, same format as the original `byteSize` ("12.3 MB").
 pub fn byte_size(n: u64) -> String {
     const SUFFIX: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
@@ -118,6 +148,24 @@ mod tests {
         assert!(!is_valid_part_key("http://evil/x"));
         assert!(!is_valid_part_key("/other/path"));
         assert!(!is_valid_part_key("/library/parts/1?X-Plex-Token=a"));
+    }
+
+    #[test]
+    fn subdir_normalisation() {
+        let root = std::path::Path::new("/downloads");
+        assert_eq!(normalize_subdir(root, "").unwrap(), "");
+        assert_eq!(normalize_subdir(root, "  ").unwrap(), "");
+        assert_eq!(normalize_subdir(root, "/downloads").unwrap(), "");
+        assert_eq!(normalize_subdir(root, "/downloads/").unwrap(), "");
+        assert_eq!(normalize_subdir(root, "/downloads/tv-shows").unwrap(), "tv-shows");
+        assert_eq!(normalize_subdir(root, "tv-shows/").unwrap(), "tv-shows");
+        assert_eq!(normalize_subdir(root, "./a//b").unwrap(), "a/b");
+        assert!(normalize_subdir(root, "../etc").is_err());
+        assert!(normalize_subdir(root, "a/../../etc").is_err());
+        assert!(normalize_subdir(root, "/etc").is_err());
+        assert!(normalize_subdir(root, "/downloads/../etc").is_err());
+        assert!(normalize_subdir(root, "/downloadsX").is_err());
+        assert!(normalize_subdir(root, "bad\u{0}name").is_err());
     }
 
     #[test]

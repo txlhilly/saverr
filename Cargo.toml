@@ -2,7 +2,7 @@
 name = "saverr"
 version = "2.0.0"
 edition = "2021"
-rust-version = "1.88"
+rust-version = "1.89"
 description = "Saverr: download media from a Plex server through a web interface"
 
 [dependencies]

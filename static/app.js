@@ -391,6 +391,12 @@ async function loadSettings() {
   S.configured = s.configured;
   $('current-server').textContent = s.configured ? `${s.name || s.server} (${s.server})` : 'none';
   $('dl-dir').value = s.download_dir;
+  for (const t of ['movie', 'show', 'artist']) {
+    const el = $('path-' + t);
+    el.value = s.paths[t];
+    el.placeholder = `Default: ${s.download_dir}`;
+  }
+  $('folders').open = Object.values(s.paths).some(Boolean);
   $('opt-ssl').checked = s.ssl;
   $('opt-log').checked = s.logging;
   $('settings-version').textContent = `Ver. ${s.version}`;
@@ -489,6 +495,18 @@ async function saveOption(body) {
   try { await api('/settings', { method: 'POST', body }); } catch (e) { status($('test-status'), e.message, 'bad'); }
 }
 
+async function saveFolders() {
+  const st = $('folders-status');
+  try {
+    const s = await api('/settings', {
+      method: 'POST',
+      body: { movie_path: $('path-movie').value, show_path: $('path-show').value, artist_path: $('path-artist').value },
+    });
+    for (const t of ['movie', 'show', 'artist']) $('path-' + t).value = s.paths[t]; // show the normalised path
+    status(st, 'Folders Saved!', 'ok');
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
 async function testConnection() {
   const st = $('test-status');
   status(st, 'Testing ...');
@@ -530,6 +548,7 @@ async function init() {
   $('btn-server-use').addEventListener('click', useServer);
   $('btn-manual').addEventListener('click', saveManual);
   $('btn-test').addEventListener('click', testConnection);
+  $('btn-folders').addEventListener('click', saveFolders);
   $('opt-ssl').addEventListener('change', (e) => saveOption({ ssl: e.target.checked }));
   $('opt-log').addEventListener('change', (e) => saveOption({ logging: e.target.checked }));
   $('settings').addEventListener('close', onSettingsClosed);

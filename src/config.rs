@@ -71,6 +71,11 @@ pub struct Settings {
     pub logging: bool,
     /// Stable client identifier sent to plex.tv.
     pub client_id: String,
+    /// Optional per-media-type download folders, stored relative to the download root
+    /// (empty = use the root itself). Always validated with `util::normalize_subdir`.
+    pub movie_path: String,
+    pub show_path: String,
+    pub artist_path: String,
 }
 
 impl Settings {

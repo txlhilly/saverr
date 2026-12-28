@@ -116,9 +116,23 @@
     <div class="current">Current server: <b id="current-server">none</b></div>
 
     <h3>3. Options</h3>
-    <label class="field-label">Download folder</label>
+    <label class="field-label" for="dl-dir">Default download folder</label>
     <input id="dl-dir" type="text" readonly>
     <p class="note">Set by the container volume (<code>/downloads</code>) or <code>SAVERR_DOWNLOAD_DIR</code>.</p>
+    <details id="folders">
+      <summary>Folders per media type (optional)</summary>
+      <p class="note">Leave blank to save into the default folder. Folders must be inside it, for example <code>/downloads/movies</code> or just <code>movies</code>.</p>
+      <label class="field-label" for="path-movie">Movies</label>
+      <input id="path-movie" type="text" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="path-show">TV Shows</label>
+      <input id="path-show" type="text" autocomplete="off" spellcheck="false">
+      <label class="field-label" for="path-artist">Artists (music)</label>
+      <input id="path-artist" type="text" autocomplete="off" spellcheck="false">
+      <div class="row">
+        <button id="btn-folders" type="button" class="primary">Save folders</button>
+        <span id="folders-status" class="status"></span>
+      </div>
+    </details>
     <label class="check"><input id="opt-ssl" type="checkbox"> SSL required (HTTPS to the server; certificate errors ignored)</label>
     <label class="check"><input id="opt-log" type="checkbox"> Debug logging (writes saverrLog.txt in the config folder)</label>
 

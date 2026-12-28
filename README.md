@@ -33,6 +33,15 @@ Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DO
 | `SAVERR_PLEX_TV_URL` | `https://plex.tv` | Override for testing |
 | `RUST_LOG` | `info` | Log level (`docker logs saverr`) |
 
+### Separate folders per media type
+
+By default everything is saved to `/downloads`. To send movies, TV and music to different host folders:
+
+1. In `docker-compose.yml`, uncomment the extra volume lines (or add your own) and mount each one **inside** `/downloads`, for example `./media/movies:/downloads/movies` and `./media/tv-shows:/downloads/tv-shows`.
+2. In Saverr, open Settings, expand **Folders per media type**, and enter the container path for each type (`/downloads/movies` or just `movies`), then **Save folders**.
+
+A type with no folder entered saves to `/downloads`. Folders must be inside the default folder; paths that leave it (`..`, `/etc`) are rejected. Bulk downloads keep their layout beneath the mapped folder (for example `/downloads/tv-shows/Show/Season 1/`).
+
 **Security.** Anyone who can open the UI can browse your Plex library and write files to your download folder. If the port is reachable by anyone you do not trust, set `SAVERR_USER`/`SAVERR_PASSWORD` and put it behind HTTPS (a reverse proxy), because Basic auth is sent in clear text over plain HTTP. Tokens are never sent to the browser; thumbnails are proxied through the server. The container runs as a non-root user with a read-only root filesystem.
 
 ## What was kept, what changed

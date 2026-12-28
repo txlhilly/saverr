@@ -122,8 +122,36 @@ fn settings_json(st: &AppState) -> Value {
         "has_server_token": !s.server_token.is_empty(),
         "configured": s.is_configured(),
         "download_dir": st.cfg.download_dir.to_string_lossy(),
+        // Per-type folders as full paths; empty string = not mapped (uses download_dir).
+        "paths": {
+            "movie": full_path(&st.cfg.download_dir, &s.movie_path),
+            "show": full_path(&st.cfg.download_dir, &s.show_path),
+            "artist": full_path(&st.cfg.download_dir, &s.artist_path),
+        },
         "version": VERSION,
     })
+}
+
+fn full_path(root: &std::path::Path, rel: &str) -> String {
+    if rel.is_empty() {
+        String::new()
+    } else {
+        root.join(rel).to_string_lossy().into_owned()
+    }
+}
+
+/// Where a given media type is saved: its mapped folder, or the download root.
+fn download_base(root: &std::path::Path, s: &crate::config::Settings, mt: MediaType) -> std::path::PathBuf {
+    let rel = match mt {
+        MediaType::Movie => &s.movie_path,
+        MediaType::Show => &s.show_path,
+        MediaType::Artist => &s.artist_path,
+    };
+    if rel.is_empty() {
+        root.to_path_buf()
+    } else {
+        root.join(rel)
+    }
 }
 
 async fn get_settings(State(st): State<AppState>) -> Json<Value> {
@@ -138,6 +166,20 @@ struct SettingsUpdate {
     server_token: Option<String>,
     ssl: Option<bool>,
     logging: Option<bool>,
+    /// Per-media-type download folders (inside the download root). Empty string clears the mapping.
+    movie_path: Option<String>,
+    show_path: Option<String>,
+    artist_path: Option<String>,
+}
+
+/// Validate an optional folder field against the download root.
+fn check_folder(root: &std::path::Path, v: &Option<String>, label: &str) -> Result<Option<String>, ApiError> {
+    match v {
+        None => Ok(None),
+        Some(s) => crate::util::normalize_subdir(root, s)
+            .map(Some)
+            .map_err(|e| ApiError::bad(format!("{label}: {e}"))),
+    }
 }
 
 /// Accepts "http://host:32400/", "host", "host:32400" and returns ("host:32400", Some(is_https)).
@@ -175,8 +217,21 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
         Some(s) => Some(normalize_server(s)?),
         None => None,
     };
+    let root = &st.cfg.download_dir;
+    let movie_path = check_folder(root, &u.movie_path, "Movies folder")?;
+    let show_path = check_folder(root, &u.show_path, "TV Shows folder")?;
+    let artist_path = check_folder(root, &u.artist_path, "Artists folder")?;
     st.settings
         .update(|s| {
+            if let Some(p) = &movie_path {
+                s.movie_path = p.clone();
+            }
+            if let Some(p) = &show_path {
+                s.show_path = p.clone();
+            }
+            if let Some(p) = &artist_path {
+                s.artist_path = p.clone();
+            }
             if let Some(n) = &u.name {
                 s.name = n.trim().to_string();
             }
@@ -392,15 +447,16 @@ async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadReques
         return Err(ApiError::bad("invalid item id"));
     }
     let server = st.server()?;
-    if let Err(e) = tokio::fs::create_dir_all(&st.cfg.download_dir).await {
-        let msg = format!("Could not validate download directory {}: {e}", st.cfg.download_dir.display());
+    let base = download_base(&st.cfg.download_dir, &st.settings.get(), r.media_type);
+    if let Err(e) = tokio::fs::create_dir_all(&base).await {
+        let msg = format!("Could not validate download directory {}: {e}", base.display());
         st.logger.error(&msg);
         return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg));
     }
     let plan_server = server.clone();
     let (mt, scope, id) = (r.media_type, r.scope, r.id);
     st.downloads
-        .start(scope, server, st.cfg.download_dir.clone(), async move { plan_server.plan(mt, scope, &id).await })
+        .start(scope, server, base, async move { plan_server.plan(mt, scope, &id).await })
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "started": true })))
 }

@@ -3,7 +3,7 @@
 # ---- build -------------------------------------------------------------------------------------
 # Static musl build so the binary runs on `scratch` (no libc, no shell, no OS). TLS is rustls with
 # bundled webpki roots, so no system CA certificates are needed either.
-FROM rust:1.88-bookworm AS build
+FROM rust:1-bookworm AS build
 WORKDIR /src
 
 # musl-tools provides musl-gcc, which `ring` (rustls) needs to compile its C/asm code.
