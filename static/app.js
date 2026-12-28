@@ -1,0 +1,541 @@
+'use strict';
+// Saverr web UI. Plain JS, no build step. All server-supplied text is inserted with
+// textContent / option.text so Plex metadata can never inject markup.
+
+const $ = (id) => document.getElementById(id);
+
+const TYPES = {
+  movie:  { searchLabel: 'Search Movie:',     hint: "Searches by first letter. Excluding 'The' and 'A'", found: 'Movies' },
+  show:   { searchLabel: 'Search TV Show:',   hint: "Searches by first letter. Excluding 'The' and 'A'", found: 'TV Shows', parent: 'Season:', child: 'Episode:' },
+  artist: { searchLabel: 'Search Artist:',    hint: 'Searches by artist name', found: 'Artists', parent: 'Album:', child: 'Track:' },
+};
+
+const S = {
+  type: 'movie',
+  results: [],     // search hits
+  item: null,      // selected movie / show / artist
+  parents: [],     // seasons or albums
+  children: [],    // episodes or tracks
+  configured: false,
+  job: null,       // last download snapshot
+  timer: null,
+};
+
+// ---------- helpers ----------
+
+async function api(path, opts = {}) {
+  const init = { method: opts.method || 'GET', headers: {} };
+  if (opts.body !== undefined) {
+    init.headers['Content-Type'] = 'application/json';
+    init.body = JSON.stringify(opts.body);
+  }
+  let resp;
+  try {
+    resp = await fetch('/api' + path, init);
+  } catch (e) {
+    throw new Error('Cannot reach the Saverr server');
+  }
+  let data = null;
+  try { data = await resp.json(); } catch (_) { /* non-JSON error body */ }
+  if (!resp.ok) throw new Error((data && data.error) || `Request failed (${resp.status})`);
+  return data;
+}
+
+function byteSize(n) {
+  const sfx = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
+  let i = 0;
+  while (n > 1024 && i < sfx.length - 1) { n /= 1024; i++; }
+  return `${n.toFixed(1)} ${sfx[i]}`;
+}
+
+function eta(secs) {
+  if (secs == null) return '';
+  if (secs < 60) return ' - less than a minute remaining';
+  const m = Math.round(secs / 60);
+  if (m < 120) return ` - approx. ${m} minute${m === 1 ? '' : 's'} remaining`;
+  return ` - approx. ${(m / 60).toFixed(1)} hours remaining`;
+}
+
+function setOptions(select, options, selectedIndex = 0) {
+  select.replaceChildren();
+  options.forEach((o) => select.add(new Option(o.label, o.value)));
+  if (options.length) select.selectedIndex = Math.min(selectedIndex, options.length - 1);
+}
+
+function clearInfo() {
+  $('media-title').textContent = '';
+  $('media-title').classList.remove('error');
+  $('media-rating').textContent = '';
+  $('media-score').textContent = '';
+  $('media-summary').textContent = '';
+  $('thumb').hidden = true;
+}
+
+function showInfo({ title, rating, score, summary }) {
+  $('media-title').classList.remove('error');
+  $('media-title').textContent = title || '';
+  $('media-rating').textContent = rating || '';
+  $('media-score').textContent = score || '';
+  $('media-summary').textContent = summary || '';
+}
+
+function showBanner(text, isError) {
+  clearInfo();
+  $('media-title').textContent = isError ? text : '';
+  $('media-title').classList.toggle('error', !!isError);
+  $('media-summary').textContent = isError ? '' : text;
+}
+
+function describe(item) {
+  const t = item.year ? `${item.title} (${item.year})` : item.title;
+  const out = { title: t, summary: item.summary || '' };
+  if (item.kind !== 'artist') out.rating = item.content_rating || 'No Rating';
+  if (item.rating != null) out.score = String(item.rating);
+  return out;
+}
+
+function jobIsActive() { return !!(S.job && S.job.active); }
+
+function refreshDownloadButton() {
+  const ready = S.item && !jobIsActive() && (S.type === 'movie' || $('episodes').options.length > 0);
+  $('btn-download').disabled = !ready;
+}
+
+// ---------- media type / search ----------
+
+function selectType(type) {
+  S.type = type;
+  const t = TYPES[type];
+  $('search').value = '';
+  $('search-label').textContent = t.searchLabel;
+  $('search-label').title = t.hint;
+  $('pickers').hidden = type === 'movie';
+  if (t.parent) {
+    $('season-label').textContent = t.parent;
+    $('episode-label').textContent = t.child;
+  }
+  resetResults();
+  hideFinishedJob();
+}
+
+function resetResults() {
+  S.results = []; S.item = null; S.parents = []; S.children = [];
+  setOptions($('results'), []);
+  $('results').disabled = true;
+  setOptions($('seasons'), []);
+  setOptions($('episodes'), []);
+  clearInfo();
+  refreshDownloadButton();
+}
+
+async function doSearch() {
+  const q = $('search').value.trim();
+  resetResults();
+  hideFinishedJob();
+  if (!q) { setOptions($('results'), [{ label: 'Enter something to search for', value: '' }]); return; }
+  setOptions($('results'), [{ label: 'Searching ...', value: '' }]);
+  try {
+    const data = await api(`/search?type=${encodeURIComponent(S.type)}&q=${encodeURIComponent(q)}`);
+    S.results = data.items;
+    if (!S.results.length) {
+      setOptions($('results'), [{ label: 'No results found!', value: '' }]);
+      return;
+    }
+    const opts = S.results.map((r, i) => ({ label: r.year ? `${r.title} (${r.year})` : r.title, value: String(i) }));
+    const head = { label: `${S.results.length} ${TYPES[S.type].found} found!`, value: '' };
+    // With a single hit, select it straight away.
+    setOptions($('results'), S.results.length === 1 ? opts : [head, ...opts]);
+    $('results').disabled = false;
+    if (S.results.length === 1) onResultChange();
+  } catch (e) {
+    setOptions($('results'), [{ label: 'Error! Check settings/token/server status?', value: '' }]);
+    showBanner(e.message, true);
+  }
+}
+
+async function onResultChange() {
+  hideFinishedJob();
+  const v = $('results').value;
+  if (v === '') return;
+  const item = S.results[Number(v)];
+  if (!item) return;
+  S.item = item;
+  S.parents = []; S.children = [];
+  setOptions($('seasons'), []);
+  setOptions($('episodes'), []);
+  showInfo(describe(item));
+  const thumb = $('thumb');
+  thumb.src = item.has_thumb ? `/api/thumb?id=${encodeURIComponent(item.id)}` : '/img/loading.png';
+  thumb.hidden = false;
+  refreshDownloadButton();
+
+  if (S.type === 'movie') return;
+  try {
+    const data = await api(`/children?id=${encodeURIComponent(item.id)}`);
+    if (S.item !== item) return; // selection changed while loading
+    S.parents = data.items;
+    const opts = S.parents.map((p, i) => ({ label: p.title, value: String(i) }));
+    if (S.parents.length >= 2) {
+      opts.unshift({ label: S.type === 'show' ? 'All episodes' : 'All Albums', value: 'all' });
+    }
+    setOptions($('seasons'), opts, S.parents.length >= 2 ? 1 : 0);
+    await onParentChange();
+  } catch (e) {
+    showBanner(e.message, true);
+  }
+}
+
+async function onParentChange() {
+  hideFinishedJob();
+  const item = S.item;
+  const v = $('seasons').value;
+  const isShow = S.type === 'show';
+  S.children = [];
+  if (v === 'all') {
+    setOptions($('episodes'), [{ label: isShow ? 'All' : 'All Tracks', value: 'all' }]);
+    showInfo({
+      title: isShow ? 'Download All Episodes from All Seasons' : 'Download All Albums',
+      summary: `Notice: This may take a very long time depending on number of ${isShow ? 'seasons/episodes' : 'albums/tracks'}.`,
+    });
+    $('thumb').hidden = true;
+    refreshDownloadButton();
+    return;
+  }
+  const parent = S.parents[Number(v)];
+  if (!parent) { setOptions($('episodes'), []); refreshDownloadButton(); return; }
+  try {
+    const data = await api(`/children?id=${encodeURIComponent(parent.id)}`);
+    if (S.item !== item || $('seasons').value !== v) return;
+    S.children = data.items;
+    const opts = S.children.map((c, i) => ({
+      label: isShow ? `${c.index ?? i + 1} - ${c.title}` : c.title,
+      value: String(i),
+    }));
+    if (S.children.length >= 2) opts.push({ label: isShow ? 'All' : 'All Tracks', value: 'all' });
+    setOptions($('episodes'), opts);
+    $('thumb').hidden = !item.has_thumb;
+    onChildChange();
+  } catch (e) {
+    showBanner(e.message, true);
+  }
+}
+
+function onChildChange() {
+  hideFinishedJob();
+  const v = $('episodes').value;
+  const isShow = S.type === 'show';
+  if (v === 'all') {
+    const parent = S.parents[Number($('seasons').value)];
+    showInfo({
+      title: `Download All ${isShow ? 'Episodes' : 'Tracks'} from ${parent ? parent.title : ''}`,
+      summary: `Notice: This may take a very long time depending on number of ${isShow ? 'episodes' : 'tracks'}.`,
+    });
+  } else if (S.children[Number(v)]) {
+    showInfo(describe(S.children[Number(v)]));
+  }
+  refreshDownloadButton();
+}
+
+// ---------- downloads ----------
+
+function buildDownloadRequest() {
+  if (S.type === 'movie') return { media_type: 'movie', scope: 'item', id: S.item.id };
+  const parentVal = $('seasons').value;
+  const childVal = $('episodes').value;
+  if (parentVal === 'all') return { media_type: S.type, scope: 'all', id: S.item.id };
+  const parent = S.parents[Number(parentVal)];
+  if (childVal === 'all') return { media_type: S.type, scope: 'season', id: parent.id };
+  return { media_type: S.type, scope: 'item', id: S.children[Number(childVal)].id };
+}
+
+async function startDownload() {
+  const dlTitle = $('dl-title');
+  $('dl').hidden = false;
+  dlTitle.className = 'dl-title';
+  dlTitle.textContent = 'Processing download request ...';
+  $('dl-progress').textContent = '';
+  $('btn-download').disabled = true;
+  try {
+    await api('/download', { method: 'POST', body: buildDownloadRequest() });
+    S.job = { active: true, state: 'preparing' };
+    startPolling();
+  } catch (e) {
+    dlTitle.className = 'dl-title bad';
+    dlTitle.textContent = e.message;
+    refreshDownloadButton();
+  }
+}
+
+function startPolling() {
+  if (S.timer) return;
+  S.timer = setInterval(pollStatus, 1000);
+  pollStatus();
+}
+
+async function pollStatus() {
+  try {
+    const j = await api('/download/status');
+    S.job = j;
+    renderJob(j);
+    if (!j.active && S.timer) { clearInterval(S.timer); S.timer = null; }
+  } catch (_) { /* transient; keep polling */ }
+}
+
+function renderJob(j) {
+  const panel = $('dl');
+  const title = $('dl-title');
+  const prog = $('dl-progress');
+  const bar = $('bar');
+  const pause = $('btn-pause');
+  const cancel = $('btn-cancel');
+
+  if (j.state === 'idle') { panel.hidden = true; refreshDownloadButton(); return; }
+  panel.hidden = false;
+  title.className = 'dl-title';
+  prog.className = 'dl-progress';
+  const multi = j.kind !== 'one';
+  const skipped = j.skipped ? ` (${j.skipped} already existed)` : '';
+
+  switch (j.state) {
+    case 'preparing':
+      title.textContent = 'Processing download request ...';
+      prog.textContent = '';
+      bar.hidden = true;
+      pause.hidden = true;
+      cancel.hidden = false;
+      break;
+    case 'transferring':
+    case 'paused': {
+      title.textContent = multi
+        ? `Completed: ${j.files_done} of ${j.files_total} ${j.unit}${skipped}`
+        : `Downloading: ${j.current_file}`;
+      if (j.state === 'paused') {
+        prog.textContent = 'Download Paused!';
+        prog.className = 'dl-progress paused';
+      } else {
+        const speed = j.speed_bps ? ` at ${byteSize(j.speed_bps)}/s` : '';
+        prog.textContent = `${byteSize(j.bytes_done)} of ${byteSize(j.bytes_total)} (${j.percent}%)${speed}${eta(j.eta_secs)}`;
+      }
+      bar.hidden = false;
+      bar.value = j.percent;
+      pause.hidden = false;
+      pause.textContent = j.state === 'paused' ? 'Resume' : 'Pause';
+      cancel.hidden = false;
+      break;
+    }
+    case 'completed': {
+      const t = j.elapsed_secs < 60 ? `${j.elapsed_secs} seconds` : `${Math.floor(j.elapsed_secs / 60)} minutes`;
+      title.className = 'dl-title ok';
+      title.textContent = j.message || `Download Completed in: ${t}${j.skipped ? skipped : ''}`;
+      prog.textContent = '';
+      bar.hidden = true; pause.hidden = true; cancel.hidden = true;
+      break;
+    }
+    case 'cancelled':
+      title.className = 'dl-title bad';
+      title.textContent = 'Download Cancelled!';
+      prog.textContent = '';
+      bar.hidden = true; pause.hidden = true; cancel.hidden = true;
+      break;
+    case 'failed':
+      title.className = 'dl-title bad';
+      title.textContent = `Download Failed! ${j.message || ''}`.trim();
+      prog.textContent = '';
+      bar.hidden = true; pause.hidden = true; cancel.hidden = true;
+      break;
+  }
+  refreshDownloadButton();
+}
+
+// Like the desktop app, finished/failed messages disappear once you pick something else.
+function hideFinishedJob() {
+  if (S.job && !S.job.active && S.job.state !== 'idle') {
+    $('dl').hidden = true;
+    S.job = { active: false, state: 'idle' };
+  }
+}
+
+async function togglePause() {
+  try {
+    await api(S.job && S.job.state === 'paused' ? '/download/resume' : '/download/pause', { method: 'POST' });
+    pollStatus();
+  } catch (e) { $('dl-progress').textContent = e.message; }
+}
+
+async function cancelDownload() {
+  if (!confirm('Are you sure you want to cancel the download?\nAll non-completed files will be deleted!')) return;
+  try {
+    await api('/download/cancel', { method: 'POST' });
+    pollStatus();
+  } catch (e) { $('dl-progress').textContent = e.message; }
+}
+
+// ---------- settings dialog ----------
+
+function status(el, text, kind) {
+  el.textContent = text;
+  el.className = 'status' + (kind ? ' ' + kind : '');
+}
+
+async function loadSettings() {
+  const s = await api('/settings');
+  S.configured = s.configured;
+  $('current-server').textContent = s.configured ? `${s.name || s.server} (${s.server})` : 'none';
+  $('dl-dir').value = s.download_dir;
+  $('opt-ssl').checked = s.ssl;
+  $('opt-log').checked = s.logging;
+  $('settings-version').textContent = `Ver. ${s.version}`;
+  status($('link-status'), s.has_user_token ? 'Plex account linked' : 'Not linked', s.has_user_token ? 'ok' : '');
+  return s;
+}
+
+async function openSettings() {
+  try { await loadSettings(); } catch (e) { status($('test-status'), e.message, 'bad'); }
+  $('settings').showModal();
+}
+
+let pinTimer = null;
+function stopPinPolling() { if (pinTimer) { clearInterval(pinTimer); pinTimer = null; } }
+
+async function linkPlex() {
+  stopPinPolling();
+  const st = $('link-status');
+  status(st, 'Requesting code ...');
+  try {
+    const pin = await api('/auth/pin', { method: 'POST' });
+    $('link-url').href = pin.auth_url;
+    $('link-code').textContent = pin.code;
+    $('link-box').hidden = false;
+    status(st, 'Waiting for approval ...');
+    const started = Date.now();
+    pinTimer = setInterval(async () => {
+      if (Date.now() - started > 5 * 60 * 1000) { stopPinPolling(); status(st, 'Code expired. Try again.', 'bad'); return; }
+      try {
+        const r = await api(`/auth/pin/check?id=${pin.id}&code=${encodeURIComponent(pin.code)}`);
+        if (r.linked) {
+          stopPinPolling();
+          $('link-box').hidden = true;
+          status(st, r.user ? `Linked as ${r.user}` : 'Plex account linked', 'ok');
+        }
+      } catch (e) { stopPinPolling(); status(st, e.message, 'bad'); }
+    }, 2000);
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
+async function saveToken() {
+  const st = $('link-status');
+  status(st, 'Checking token ...');
+  try {
+    const r = await api('/auth/token', { method: 'POST', body: { token: $('token-input').value } });
+    $('token-input').value = '';
+    status(st, `Linked as ${r.user}`, 'ok');
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
+let serverList = [];
+async function listServers() {
+  const st = $('server-status');
+  status(st, 'Searching ...');
+  $('server-picker').hidden = true;
+  try {
+    serverList = (await api('/servers')).servers;
+    if (!serverList.length) { status(st, 'No Plex servers found! Got token?', 'bad'); return; }
+    const opts = [];
+    serverList.forEach((srv, si) => srv.connections.forEach((c, ci) => {
+      const tags = [c.local ? 'local' : 'remote', c.relay ? 'relay' : null, c.protocol === 'https' ? 'https' : null]
+        .filter(Boolean).join(', ');
+      opts.push({ label: `${srv.name} - ${c.address}:${c.port} (${tags})`, value: `${si}:${ci}`, sort: (c.relay ? 2 : 0) + (c.local ? 0 : 1) });
+    }));
+    opts.sort((a, b) => a.sort - b.sort);
+    setOptions($('server-select'), opts);
+    $('server-picker').hidden = false;
+    status(st, `${serverList.length} Plex server${serverList.length === 1 ? '' : 's'} found!`, 'ok');
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
+async function useServer() {
+  const st = $('server-status');
+  const [si, ci] = $('server-select').value.split(':').map(Number);
+  const srv = serverList[si];
+  try {
+    await api('/servers/select', { method: 'POST', body: { id: srv.id, connection: ci } });
+    await loadSettings();
+    status(st, 'Server Saved!', 'ok');
+  } catch (e) { status(st, 'Error saving! ' + e.message, 'bad'); }
+}
+
+async function saveManual() {
+  const st = $('server-status');
+  try {
+    const body = { server: $('manual-server').value };
+    if ($('manual-token').value) body.server_token = $('manual-token').value;
+    await api('/settings', { method: 'POST', body });
+    $('manual-token').value = '';
+    await loadSettings();
+    status(st, 'Server Saved!', 'ok');
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
+async function saveOption(body) {
+  try { await api('/settings', { method: 'POST', body }); } catch (e) { status($('test-status'), e.message, 'bad'); }
+}
+
+async function testConnection() {
+  const st = $('test-status');
+  status(st, 'Testing ...');
+  try {
+    const r = await api('/servers/test');
+    status(st, `Connected: ${r.server}`, 'ok');
+  } catch (e) { status(st, e.message, 'bad'); }
+}
+
+async function onSettingsClosed() {
+  stopPinPolling();
+  try {
+    const s = await loadSettings();
+    resetResults();
+    $('search').value = '';
+    if (!s.configured) showBanner('Settings are not fully configured.\nPlease click the gear icon before searching.', false);
+  } catch (_) { /* ignore */ }
+}
+
+// ---------- init ----------
+
+async function init() {
+  document.querySelectorAll('input[name="type"]').forEach((r) =>
+    r.addEventListener('change', () => r.checked && selectType(r.value)));
+  $('btn-search').addEventListener('click', doSearch);
+  $('search').addEventListener('keyup', (e) => { if (e.key === 'Enter') doSearch(); });
+  $('results').addEventListener('change', onResultChange);
+  $('seasons').addEventListener('change', onParentChange);
+  $('episodes').addEventListener('change', onChildChange);
+  $('btn-download').addEventListener('click', startDownload);
+  $('btn-pause').addEventListener('click', togglePause);
+  $('btn-cancel').addEventListener('click', cancelDownload);
+  $('thumb').addEventListener('error', () => { $('thumb').src = '/img/loading.png'; });
+
+  $('btn-settings').addEventListener('click', openSettings);
+  $('btn-link').addEventListener('click', linkPlex);
+  $('btn-token').addEventListener('click', saveToken);
+  $('btn-servers').addEventListener('click', listServers);
+  $('btn-server-use').addEventListener('click', useServer);
+  $('btn-manual').addEventListener('click', saveManual);
+  $('btn-test').addEventListener('click', testConnection);
+  $('opt-ssl').addEventListener('change', (e) => saveOption({ ssl: e.target.checked }));
+  $('opt-log').addEventListener('change', (e) => saveOption({ logging: e.target.checked }));
+  $('settings').addEventListener('close', onSettingsClosed);
+
+  try {
+    const s = await api('/status');
+    if (!s.configured) showBanner(s.message, false);
+  } catch (e) { showBanner(e.message, true); }
+
+  // Pick up a download that is already running (for example after a page refresh).
+  try {
+    const j = await api('/download/status');
+    S.job = j;
+    if (j.state !== 'idle') { renderJob(j); if (j.active) startPolling(); }
+  } catch (_) { /* ignore */ }
+}
+
+init();

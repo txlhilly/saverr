@@ -1,0 +1,22 @@
+services:
+  saverr:
+    build: .
+    image: saverr:latest
+    container_name: saverr
+    restart: unless-stopped
+    # Run as your own user so downloaded files are owned by you. Find yours with `id -u` / `id -g`.
+    user: "${PUID:-1000}:${PGID:-1000}"
+    ports:
+      - "8080:8080"
+    environment:
+      # Strongly recommended: require a login for the web UI. Leave both empty to disable.
+      SAVERR_USER: "${SAVERR_USER:-}"
+      SAVERR_PASSWORD: "${SAVERR_PASSWORD:-}"
+      # RUST_LOG: debug
+    volumes:
+      - ./config:/config                       # settings.json (Plex tokens) and saverrLog.txt
+      - ${DOWNLOAD_DIR:-./downloads}:/downloads  # where media is saved
+    read_only: true
+    cap_drop: [ALL]
+    security_opt:
+      - no-new-privileges:true

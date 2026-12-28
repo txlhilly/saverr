@@ -1,0 +1,467 @@
+//! JSON API used by the web UI, plus static file serving.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::extract::{Query, State};
+use axum::http::{header, StatusCode, Uri};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use rust_embed::RustEmbed;
+use serde::Deserialize;
+use serde_json::{json, Value};
+
+use crate::config::{AppConfig, Logger, SettingsStore};
+use crate::download::DownloadManager;
+use crate::plex::{MediaType, PlexServer, PlexTv, Scope, VERSION};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub cfg: Arc<AppConfig>,
+    pub settings: Arc<SettingsStore>,
+    pub downloads: Arc<DownloadManager>,
+    pub tv: Arc<PlexTv>,
+    pub logger: Arc<Logger>,
+}
+
+impl AppState {
+    fn server(&self) -> Result<PlexServer, ApiError> {
+        PlexServer::from_settings(&self.settings.get()).map_err(|e| ApiError::new(StatusCode::BAD_REQUEST, format!("{e:#}")))
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Errors
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug)]
+pub struct ApiError {
+    status: StatusCode,
+    message: String,
+}
+
+impl ApiError {
+    fn new(status: StatusCode, message: impl Into<String>) -> Self {
+        Self { status, message: message.into() }
+    }
+    fn bad(message: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, message)
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        (self.status, Json(json!({ "error": self.message }))).into_response()
+    }
+}
+
+/// Failures talking to Plex are reported as 502 so the UI can show "check settings / server".
+fn upstream(st: &AppState, e: anyhow::Error) -> ApiError {
+    st.logger.error(&format!("{e:#}"));
+    ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+}
+
+type ApiResult<T> = Result<Json<T>, ApiError>;
+
+// ---------------------------------------------------------------------------------------------
+// Router
+// ---------------------------------------------------------------------------------------------
+
+pub fn router(state: AppState) -> Router {
+    let api = Router::new()
+        .route("/status", get(status))
+        .route("/settings", get(get_settings).post(save_settings))
+        .route("/auth/pin", post(pin_create))
+        .route("/auth/pin/check", get(pin_check))
+        .route("/auth/token", post(save_token))
+        .route("/servers", get(list_servers))
+        .route("/servers/select", post(select_server))
+        .route("/servers/test", get(test_server))
+        .route("/search", get(search))
+        .route("/children", get(children))
+        .route("/thumb", get(thumb))
+        .route("/download", post(start_download))
+        .route("/download/status", get(download_status))
+        .route("/download/pause", post(download_pause))
+        .route("/download/resume", post(download_resume))
+        .route("/download/cancel", post(download_cancel));
+
+    Router::new()
+        .route("/healthz", get(|| async { "ok" }))
+        .nest("/api", api)
+        .fallback(static_file)
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::basic_auth))
+        .layer(axum::middleware::from_fn(crate::auth::security_headers))
+        .with_state(state)
+}
+
+// ---------------------------------------------------------------------------------------------
+// Status & settings
+// ---------------------------------------------------------------------------------------------
+
+const NOT_CONFIGURED: &str = "Settings are not fully configured.\nPlease click the gear icon before searching.";
+
+async fn status(State(st): State<AppState>) -> Json<Value> {
+    let s = st.settings.get();
+    Json(json!({
+        "version": VERSION,
+        "configured": s.is_configured(),
+        "message": if s.is_configured() { "" } else { NOT_CONFIGURED },
+    }))
+}
+
+fn settings_json(st: &AppState) -> Value {
+    let s = st.settings.get();
+    json!({
+        "name": s.name,
+        "server": s.server,
+        "ssl": s.ssl,
+        "logging": s.logging,
+        "has_user_token": !s.user_token.is_empty(),
+        "has_server_token": !s.server_token.is_empty(),
+        "configured": s.is_configured(),
+        "download_dir": st.cfg.download_dir.to_string_lossy(),
+        "version": VERSION,
+    })
+}
+
+async fn get_settings(State(st): State<AppState>) -> Json<Value> {
+    Json(settings_json(&st))
+}
+
+#[derive(Deserialize)]
+struct SettingsUpdate {
+    name: Option<String>,
+    /// `host:port`. A leading http:// or https:// is accepted and sets the SSL flag.
+    server: Option<String>,
+    server_token: Option<String>,
+    ssl: Option<bool>,
+    logging: Option<bool>,
+}
+
+/// Accepts "http://host:32400/", "host", "host:32400" and returns ("host:32400", Some(is_https)).
+fn normalize_server(input: &str) -> Result<(String, Option<bool>), ApiError> {
+    let s = input.trim();
+    let (rest, https) = if let Some(r) = s.strip_prefix("https://") {
+        (r, Some(true))
+    } else if let Some(r) = s.strip_prefix("http://") {
+        (r, Some(false))
+    } else {
+        (s, None)
+    };
+    let rest = rest.trim_end_matches('/');
+    if rest.is_empty() {
+        return Ok((String::new(), https));
+    }
+    let valid = rest
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_'));
+    if !valid {
+        return Err(ApiError::bad("Server must look like host:port, for example 192.168.1.10:32400"));
+    }
+    let with_port = if rest.rsplit_once(':').map(|(_, p)| p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty()).unwrap_or(false) {
+        rest.to_string()
+    } else if rest.starts_with('[') && rest.ends_with(']') || !rest.contains(':') {
+        format!("{rest}:32400")
+    } else {
+        rest.to_string()
+    };
+    Ok((with_port, https))
+}
+
+async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>) -> ApiResult<Value> {
+    let server = match &u.server {
+        Some(s) => Some(normalize_server(s)?),
+        None => None,
+    };
+    st.settings
+        .update(|s| {
+            if let Some(n) = &u.name {
+                s.name = n.trim().to_string();
+            }
+            if let Some((host, https)) = &server {
+                s.server = host.clone();
+                if u.ssl.is_none() {
+                    if let Some(h) = https {
+                        s.ssl = *h;
+                    }
+                }
+                if s.name.is_empty() {
+                    s.name = host.clone();
+                }
+            }
+            if let Some(t) = &u.server_token {
+                if !t.trim().is_empty() {
+                    s.server_token = t.trim().to_string();
+                }
+            }
+            if let Some(v) = u.ssl {
+                s.ssl = v;
+            }
+            if let Some(v) = u.logging {
+                s.logging = v;
+            }
+            // A manually entered server usually shares the account token.
+            if s.server_token.is_empty() && !s.user_token.is_empty() && u.server.is_some() {
+                s.server_token = s.user_token.clone();
+            }
+        })
+        .map_err(|e| upstream_internal(&st, e))?;
+    Ok(Json(settings_json(&st)))
+}
+
+fn upstream_internal(st: &AppState, e: anyhow::Error) -> ApiError {
+    st.logger.error(&format!("{e:#}"));
+    ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, format!("Error saving settings: {e:#}"))
+}
+
+// ---------------------------------------------------------------------------------------------
+// plex.tv sign-in & server selection
+// ---------------------------------------------------------------------------------------------
+
+async fn pin_create(State(st): State<AppState>) -> ApiResult<Value> {
+    let client_id = st.settings.get().client_id;
+    let pin = st.tv.create_pin(&client_id).await.map_err(|e| upstream(&st, e))?;
+    Ok(Json(json!({ "id": pin.id, "code": pin.code, "auth_url": pin.auth_url })))
+}
+
+#[derive(Deserialize)]
+struct PinCheck {
+    id: i64,
+    code: String,
+}
+
+async fn pin_check(State(st): State<AppState>, Query(q): Query<PinCheck>) -> ApiResult<Value> {
+    if q.code.is_empty() || !q.code.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad("invalid code"));
+    }
+    let client_id = st.settings.get().client_id;
+    match st.tv.check_pin(&client_id, q.id, &q.code).await {
+        Ok(Some(token)) => {
+            let user = st.tv.username(&client_id, &token).await.unwrap_or_default();
+            st.settings.update(|s| s.user_token = token).map_err(|e| upstream_internal(&st, e))?;
+            Ok(Json(json!({ "linked": true, "user": user })))
+        }
+        Ok(None) => Ok(Json(json!({ "linked": false }))),
+        Err(e) => Err(upstream(&st, e)),
+    }
+}
+
+#[derive(Deserialize)]
+struct TokenBody {
+    token: String,
+}
+
+/// Manual alternative to the PIN flow: paste an existing account token.
+async fn save_token(State(st): State<AppState>, Json(b): Json<TokenBody>) -> ApiResult<Value> {
+    let token = b.token.trim().to_string();
+    if token.is_empty() {
+        return Err(ApiError::bad("Enter a token"));
+    }
+    let client_id = st.settings.get().client_id;
+    let user = st.tv.username(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
+    st.settings.update(|s| s.user_token = token).map_err(|e| upstream_internal(&st, e))?;
+    Ok(Json(json!({ "user": user })))
+}
+
+fn require_user_token(st: &AppState) -> Result<(String, String), ApiError> {
+    let s = st.settings.get();
+    if s.user_token.is_empty() {
+        return Err(ApiError::bad("Not signed in to Plex. Link your account first."));
+    }
+    Ok((s.client_id, s.user_token))
+}
+
+async fn list_servers(State(st): State<AppState>) -> ApiResult<Value> {
+    let (client_id, token) = require_user_token(&st)?;
+    let servers = st.tv.servers(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
+    // Access tokens stay on the server.
+    let out: Vec<Value> = servers
+        .iter()
+        .map(|s| json!({ "id": s.id, "name": s.name, "owned": s.owned, "connections": s.connections }))
+        .collect();
+    Ok(Json(json!({ "servers": out })))
+}
+
+#[derive(Deserialize)]
+struct SelectServer {
+    id: String,
+    connection: usize,
+}
+
+async fn select_server(State(st): State<AppState>, Json(b): Json<SelectServer>) -> ApiResult<Value> {
+    let (client_id, token) = require_user_token(&st)?;
+    let servers = st.tv.servers(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
+    let server = servers.iter().find(|s| s.id == b.id).ok_or_else(|| ApiError::bad("Server not found"))?;
+    let conn = server.connections.get(b.connection).ok_or_else(|| ApiError::bad("Connection not found"))?;
+    let host = if conn.address.contains(':') && !conn.address.starts_with('[') {
+        format!("[{}]:{}", conn.address, conn.port) // IPv6 literal
+    } else {
+        format!("{}:{}", conn.address, conn.port)
+    };
+    let (name, access, ssl) = (server.name.clone(), server.access_token.clone(), conn.protocol == "https");
+    st.settings
+        .update(|s| {
+            s.name = name;
+            s.server = host;
+            s.server_token = if access.is_empty() { s.user_token.clone() } else { access };
+            s.ssl = ssl;
+        })
+        .map_err(|e| upstream_internal(&st, e))?;
+    Ok(Json(settings_json(&st)))
+}
+
+async fn test_server(State(st): State<AppState>) -> ApiResult<Value> {
+    let server = st.server()?;
+    let info = server.identity().await.map_err(|e| upstream(&st, e))?;
+    Ok(Json(json!({ "ok": true, "server": info })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Browsing
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    #[serde(rename = "type")]
+    kind: MediaType,
+    q: String,
+}
+
+async fn search(State(st): State<AppState>, Query(q): Query<SearchQuery>) -> ApiResult<Value> {
+    let server = st.server()?;
+    let items = server.search(q.kind, &q.q).await.map_err(|e| {
+        if e.to_string().starts_with("Enter something") {
+            ApiError::bad(e.to_string())
+        } else {
+            upstream(&st, e)
+        }
+    })?;
+    Ok(Json(json!({ "items": items })))
+}
+
+#[derive(Deserialize)]
+struct IdQuery {
+    id: String,
+}
+
+/// Seasons/albums of a show/artist, or episodes/tracks of a season/album.
+async fn children(State(st): State<AppState>, Query(q): Query<IdQuery>) -> ApiResult<Value> {
+    if !crate::util::is_valid_id(&q.id) {
+        return Err(ApiError::bad("invalid item id"));
+    }
+    let server = st.server()?;
+    let items = server.children(&q.id).await.map_err(|e| upstream(&st, e))?;
+    Ok(Json(json!({ "items": items })))
+}
+
+async fn thumb(State(st): State<AppState>, Query(q): Query<IdQuery>) -> Result<Response, ApiError> {
+    if !crate::util::is_valid_id(&q.id) {
+        return Err(ApiError::bad("invalid item id"));
+    }
+    let server = st.server()?;
+    let resp = server.thumb(&q.id).await.map_err(|e| ApiError::new(StatusCode::NOT_FOUND, format!("{e:#}")))?;
+    let ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| v.starts_with("image/"))
+        .unwrap_or("image/jpeg")
+        .to_string();
+    Ok((
+        [(header::CONTENT_TYPE, ctype), (header::CACHE_CONTROL, "private, max-age=3600".to_string())],
+        Body::from_stream(resp.bytes_stream()),
+    )
+        .into_response())
+}
+
+// ---------------------------------------------------------------------------------------------
+// Downloads
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Deserialize)]
+struct DownloadRequest {
+    media_type: MediaType,
+    scope: Scope,
+    id: String,
+}
+
+async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadRequest>) -> ApiResult<Value> {
+    if !crate::util::is_valid_id(&r.id) {
+        return Err(ApiError::bad("invalid item id"));
+    }
+    let server = st.server()?;
+    if let Err(e) = tokio::fs::create_dir_all(&st.cfg.download_dir).await {
+        let msg = format!("Could not validate download directory {}: {e}", st.cfg.download_dir.display());
+        st.logger.error(&msg);
+        return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg));
+    }
+    let plan_server = server.clone();
+    let (mt, scope, id) = (r.media_type, r.scope, r.id);
+    st.downloads
+        .start(scope, server, st.cfg.download_dir.clone(), async move { plan_server.plan(mt, scope, &id).await })
+        .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "started": true })))
+}
+
+async fn download_status(State(st): State<AppState>) -> Json<Value> {
+    Json(serde_json::to_value(st.downloads.snapshot()).unwrap_or(Value::Null))
+}
+
+async fn download_pause(State(st): State<AppState>) -> ApiResult<Value> {
+    st.downloads.pause().map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn download_resume(State(st): State<AppState>) -> ApiResult<Value> {
+    st.downloads.resume().map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+async fn download_cancel(State(st): State<AppState>) -> ApiResult<Value> {
+    st.downloads.cancel().map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Static files (embedded in the binary)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(RustEmbed)]
+#[folder = "static/"]
+struct Assets;
+
+async fn static_file(uri: Uri) -> Response {
+    let path = match uri.path().trim_start_matches('/') {
+        "" => "index.html",
+        p => p,
+    };
+    match Assets::get(path) {
+        Some(file) => {
+            let mime = mime_guess::from_path(path).first_or_octet_stream();
+            let cache = if path.ends_with(".html") { "no-cache" } else { "public, max-age=3600" };
+            (
+                [(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())],
+                file.data.into_owned(),
+            )
+                .into_response()
+        }
+        None => (StatusCode::NOT_FOUND, "Not found").into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn server_normalisation() {
+        assert_eq!(normalize_server("192.168.1.5").unwrap(), ("192.168.1.5:32400".into(), None));
+        assert_eq!(normalize_server("plex.lan:32400").unwrap(), ("plex.lan:32400".into(), None));
+        assert_eq!(normalize_server("https://plex.lan:443/").unwrap(), ("plex.lan:443".into(), Some(true)));
+        assert_eq!(normalize_server("http://10.0.0.2:32400").unwrap(), ("10.0.0.2:32400".into(), Some(false)));
+        assert!(normalize_server("evil.com/path?x=1").is_err());
+        assert!(normalize_server("a b").is_err());
+    }
+}

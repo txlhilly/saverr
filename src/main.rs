@@ -1,0 +1,106 @@
+//! Saverr: browse a Plex server and save media to disk through a web interface.
+
+mod api;
+mod auth;
+mod config;
+mod download;
+mod plex;
+mod util;
+
+use std::io::{IsTerminal, Read, Write};
+use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{Context, Result};
+use tracing_subscriber::EnvFilter;
+
+use crate::api::AppState;
+use crate::config::{AppConfig, Logger, SettingsStore};
+use crate::download::DownloadManager;
+use crate::plex::PlexTv;
+
+/// `saverr --healthcheck`: used by the Docker HEALTHCHECK so the image needs no curl.
+fn healthcheck(cfg: &AppConfig) -> i32 {
+    let addr = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), cfg.bind.port());
+    let result = (|| -> std::io::Result<bool> {
+        let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3))?;
+        s.set_read_timeout(Some(Duration::from_secs(3)))?;
+        s.write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\n\r\n")?;
+        let mut buf = String::new();
+        s.read_to_string(&mut buf)?;
+        Ok(buf.starts_with("HTTP/1.0 200") || buf.starts_with("HTTP/1.1 200"))
+    })();
+    if matches!(result, Ok(true)) {
+        0
+    } else {
+        1
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    let cfg = AppConfig::from_env()?;
+
+    if std::env::args().any(|a| a == "--healthcheck") {
+        std::process::exit(healthcheck(&cfg));
+    }
+    if std::env::args().any(|a| a == "--version") {
+        println!("saverr {}", plex::VERSION);
+        return Ok(());
+    }
+
+    tracing_subscriber::fmt()
+        .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")))
+        .with_ansi(std::io::stdout().is_terminal())
+        .init();
+
+    let settings = Arc::new(SettingsStore::load(&cfg.config_dir)?);
+    let logger = Arc::new(Logger::new(cfg.config_dir.clone(), settings.clone()));
+    let state = AppState {
+        tv: Arc::new(PlexTv::new(&cfg.plex_tv_url)),
+        downloads: Arc::new(DownloadManager::new(logger.clone())),
+        logger,
+        settings: settings.clone(),
+        cfg: Arc::new(cfg.clone()),
+    };
+
+    if let Err(e) = std::fs::create_dir_all(&cfg.download_dir) {
+        tracing::warn!("cannot create download dir {}: {e}", cfg.download_dir.display());
+    }
+
+    let app = api::router(state);
+    let listener = tokio::net::TcpListener::bind(cfg.bind)
+        .await
+        .with_context(|| format!("cannot listen on {}", cfg.bind))?;
+    tracing::info!(
+        "Saverr {} listening on http://{} (config: {}, downloads: {}, login: {})",
+        plex::VERSION,
+        cfg.bind,
+        cfg.config_dir.display(),
+        cfg.download_dir.display(),
+        if cfg.ui_user.is_some() { "required" } else { "off" }
+    );
+    if cfg.ui_user.is_none() {
+        tracing::warn!("Web UI login is disabled. Set SAVERR_USER and SAVERR_PASSWORD, or keep this port off untrusted networks.");
+    }
+
+    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    Ok(())
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let term = async {
+        if let Ok(mut s) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            s.recv().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let term = std::future::pending::<()>();
+    tokio::select! { _ = ctrl_c => {}, _ = term => {} }
+    tracing::info!("shutting down (partial downloads are kept and will resume next time)");
+}

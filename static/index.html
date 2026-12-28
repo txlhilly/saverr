@@ -1,0 +1,140 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Saverr</title>
+  <link rel="icon" href="/img/favicon.ico">
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<main class="app">
+  <header class="top">
+    <img class="logo" src="/img/plex-logo.png" alt="" width="75" height="75">
+    <h1>Saverr</h1>
+    <button id="btn-settings" class="icon-btn" type="button" title="Settings" aria-label="Settings">
+      <img src="/img/settings.png" alt="" width="25" height="25">
+    </button>
+  </header>
+
+  <section class="card" aria-label="Search">
+    <fieldset class="types">
+      <legend>Select Media Type</legend>
+      <label><input type="radio" name="type" value="movie" checked> Movies</label>
+      <label><input type="radio" name="type" value="show"> TV Shows</label>
+      <label><input type="radio" name="type" value="artist"> Artists</label>
+    </fieldset>
+
+    <label id="search-label" class="field-label" for="search" title="Searches by first letter. Excluding 'The' and 'A'">Search Movie:</label>
+    <div class="row">
+      <input id="search" type="text" autocomplete="off" spellcheck="false" maxlength="200">
+      <button id="btn-search" type="button" class="primary">Search</button>
+    </div>
+
+    <label class="field-label" for="results">Results:</label>
+    <select id="results" disabled></select>
+
+    <div id="pickers" class="pickers" hidden>
+      <div>
+        <label id="season-label" class="field-label" for="seasons">Season:</label>
+        <select id="seasons"></select>
+      </div>
+      <div>
+        <label id="episode-label" class="field-label" for="episodes">Episode:</label>
+        <select id="episodes"></select>
+      </div>
+    </div>
+
+    <div id="info" class="info">
+      <img id="thumb" class="thumb" src="/img/loading.png" alt="" width="113" height="166" hidden>
+      <div class="meta">
+        <div id="media-title" class="media-title"></div>
+        <div class="badges"><span id="media-rating"></span><span id="media-score"></span></div>
+        <p id="media-summary" class="summary"></p>
+      </div>
+    </div>
+
+    <div class="row end">
+      <button id="btn-download" type="button" class="primary" disabled>Download</button>
+    </div>
+  </section>
+
+  <section id="dl" class="card dl" hidden aria-live="polite">
+    <div id="dl-title" class="dl-title"></div>
+    <div id="dl-progress" class="dl-progress"></div>
+    <progress id="bar" max="100" value="0" hidden></progress>
+    <div class="row end">
+      <button id="btn-pause" type="button" class="primary" hidden>Pause</button>
+      <button id="btn-cancel" type="button" class="primary" hidden>Cancel</button>
+    </div>
+  </section>
+</main>
+
+<dialog id="settings">
+  <form method="dialog" class="settings-form">
+    <header class="top">
+      <img class="logo" src="/img/plex-logo.png" alt="" width="75" height="75">
+      <h2>Settings</h2>
+    </header>
+
+    <h3>1. Plex account</h3>
+    <p class="note">Your Plex password is never entered here or stored. Saverr only keeps the token Plex issues.</p>
+    <div class="row">
+      <button id="btn-link" type="button" class="primary">Link with Plex</button>
+      <span id="link-status" class="status"></span>
+    </div>
+    <div id="link-box" class="link-box" hidden>
+      Approve Saverr in the Plex window, then return here.
+      <div><a id="link-url" href="#" target="_blank" rel="noopener noreferrer">Open Plex to sign in</a>
+      <span class="muted">(code <b id="link-code"></b>)</span></div>
+    </div>
+    <details>
+      <summary>Use a token instead</summary>
+      <div class="row">
+        <input id="token-input" type="password" autocomplete="off" placeholder="Plex account token">
+        <button id="btn-token" type="button" class="primary">Save</button>
+      </div>
+    </details>
+
+    <h3>2. Server</h3>
+    <div class="row">
+      <button id="btn-servers" type="button" class="primary">List Servers</button>
+      <span id="server-status" class="status"></span>
+    </div>
+    <div id="server-picker" class="row" hidden>
+      <select id="server-select"></select>
+      <button id="btn-server-use" type="button" class="primary">Use</button>
+    </div>
+    <details>
+      <summary>Enter server manually</summary>
+      <label class="field-label" for="manual-server">Server (host:port)</label>
+      <input id="manual-server" type="text" placeholder="192.168.1.10:32400" autocomplete="off">
+      <label class="field-label" for="manual-token">Server token (optional, defaults to your account token)</label>
+      <input id="manual-token" type="password" autocomplete="off">
+      <div class="row"><button id="btn-manual" type="button" class="primary">Save</button></div>
+    </details>
+    <div class="current">Current server: <b id="current-server">none</b></div>
+
+    <h3>3. Options</h3>
+    <label class="field-label">Download folder</label>
+    <input id="dl-dir" type="text" readonly>
+    <p class="note">Set by the container volume (<code>/downloads</code>) or <code>SAVERR_DOWNLOAD_DIR</code>.</p>
+    <label class="check"><input id="opt-ssl" type="checkbox"> SSL required (HTTPS to the server; certificate errors ignored)</label>
+    <label class="check"><input id="opt-log" type="checkbox"> Debug logging (writes saverrLog.txt in the config folder)</label>
+
+    <div class="row">
+      <button id="btn-test" type="button" class="primary">Test connection</button>
+      <span id="test-status" class="status"></span>
+    </div>
+
+    <footer class="dlg-foot">
+      <a href="https://github.com/ninthwalker/saverr" target="_blank" rel="noopener noreferrer">Help</a>
+      <span id="settings-version" class="muted"></span>
+      <button id="btn-close" type="submit" class="primary">Close</button>
+    </footer>
+  </form>
+</dialog>
+
+<script src="/app.js"></script>
+</body>
+</html>

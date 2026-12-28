@@ -1,1 +1,78 @@
-# saverr
+# Saverr (Rust edition)
+
+Browse a Plex server from your browser and save movies, TV shows and music to disk.
+A portable rewrite of [ninthwalker/saverr](https://github.com/ninthwalker/saverr): a single ~6 MB Rust binary with a web UI, shipped as a Docker image.
+
+## Quick start
+
+```bash
+cp .env.example .env        # optional: set SAVERR_USER / SAVERR_PASSWORD, PUID / PGID, DOWNLOAD_DIR
+docker compose up -d --build
+```
+
+Open <http://localhost:8080>, click the gear icon, then:
+
+1. **Link with Plex**: opens plex.tv, you approve, done. No password is typed into Saverr. (Or paste an account token under "Use a token instead".)
+2. **List Servers**, pick one, **Use**. (Or enter `host:port` manually.)
+3. **Test connection**, close the dialog, and search.
+
+Downloads land in the `/downloads` volume (`./downloads` by default).
+
+Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DOWNLOAD_DIR=./downloads` set.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `SAVERR_PORT` / `SAVERR_BIND` | `8080` / `0.0.0.0` | Listen address |
+| `SAVERR_CONFIG_DIR` | `/config` | `settings.json` (holds Plex tokens, mode 0600) and `saverrLog.txt` |
+| `SAVERR_DOWNLOAD_DIR` | `/downloads` | Where files are saved |
+| `SAVERR_USER` + `SAVERR_PASSWORD` | unset | Enables HTTP Basic login for the whole UI. Set both or neither |
+| `SAVERR_PLEX_TV_URL` | `https://plex.tv` | Override for testing |
+| `RUST_LOG` | `info` | Log level (`docker logs saverr`) |
+
+**Security.** Anyone who can open the UI can browse your Plex library and write files to your download folder. If the port is reachable by anyone you do not trust, set `SAVERR_USER`/`SAVERR_PASSWORD` and put it behind HTTPS (a reverse proxy), because Basic auth is sent in clear text over plain HTTP. Tokens are never sent to the browser; thumbnails are proxied through the server. The container runs as a non-root user with a read-only root filesystem.
+
+## What was kept, what changed
+
+| Original (`Saverr.ps1`, v1.1.2) | This version |
+|---|---|
+| WinForms window, 3 radio buttons, combo boxes | Web UI with the same flow: Movies / TV Shows / Artists, search, results, Season/Episode or Album/Track, info panel, thumbnail |
+| Base64 images embedded in the script | Real files in `static/img/` (`plex-logo.png`, `loading.png`, `settings.png`, `favicon.ico`), extracted unchanged from the original |
+| Search by first letter, strip leading "The"/"A" | Same, plus digits (`#` index) and a full-scan fallback |
+| "All episodes" / "All Albums" / "All" / "All Tracks" bulk downloads | Same, same folder layout: `Show/Season N/file`, `Artist/Album/file`; single items go to the root |
+| Skip files that already exist in bulk jobs | Same, and the UI reports how many were skipped |
+| Windows BITS transfer, pause/resume/cancel, ETA | Built-in downloader: real pause/resume via HTTP `Range`, cancel deletes partial files and keeps finished ones, progress, speed, ETA, empty-folder cleanup |
+| 30 s timeout waiting for a download to start; 404 message | Same (plus a 60 s stall timeout) |
+| plex.tv username/password (`users/sign_in.xml`) | plex.tv PIN link flow (works with 2FA, password never touches Saverr) or pasted token |
+| `plex.tv/pms/servers` and an `ipinfo.io` lookup to guess local vs remote | `plex.tv/api/v2/resources`; you pick the connection (local / remote / relay). No third-party lookup |
+| "SSL Required" checkbox (HTTPS + ignore cert errors) | Same checkbox, same meaning, applied immediately (no restart) |
+| "Debug logging" to `saverrLog.txt` | Same, in the config folder; errors always go to the container log |
+| Folder picker for download path | Download folder is the container volume (or `SAVERR_DOWNLOAD_DIR`) |
+| `saverrSettings.xml` (Clixml) | `settings.json` |
+| 200-file BITS job limit | Removed (it was a BITS limitation) |
+| Blocks closing the app mid-download | Not needed. A page refresh re-attaches to the running download. Stopping the container keeps `.part` files, and the next download of the same item resumes from them |
+
+Deliberate improvements: bulk jobs take the first file of each item (not every duplicate version); ids and Plex-supplied paths are validated and file names sanitised (`..`, separators and Windows-invalid characters cannot escape the download folder); one download runs at a time, as before.
+
+Not carried over: the original's artist code path contained unused leftovers (`$trackList`, `$artistsList`) that never affected behaviour, so they have no equivalent.
+
+## Development
+
+```bash
+cargo test                                           # unit tests
+cargo build --release
+python3 tests/smoke_test.py target/release/saverr    # end-to-end API test against tests/mock_plex.py (62 checks)
+```
+
+`tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files). `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
+
+### API (used by the UI)
+
+`GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `GET /api/auth/pin/check`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `GET /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`.
+
+## Known limits
+
+- Verified against a mock Plex server built from the documented JSON API, not against a live Plex Media Server. If your server returns something unexpected, enable **Debug logging** and check `saverrLog.txt`.
+- The Dockerfile and compose file were written but not built in the authoring environment (no Docker available there). The Rust binary, tests and UI were all built and run.
+- Plex relay connections are listed but are bandwidth-limited by Plex; prefer a local or direct remote connection.

@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""End-to-end test: starts mock_plex.py and the saverr binary, then drives the HTTP API.
+
+    python3 tests/smoke_test.py /path/to/saverr-binary
+"""
+import base64
+import hashlib
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.error
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = sys.argv[1] if len(sys.argv) > 1 else "saverr"
+MOCK_PORT, APP_PORT = 32499, 18080
+BASE = f"http://127.0.0.1:{APP_PORT}"
+AUTH = "Basic " + base64.b64encode(b"admin:s3cret").decode()
+
+tmp = tempfile.mkdtemp(prefix="saverr-smoke-")
+CFG, DL = os.path.join(tmp, "config"), os.path.join(tmp, "downloads")
+procs, failures, checks = [], [], 0
+
+
+def check(cond, label):
+    global checks
+    checks += 1
+    print(("  ok   " if cond else "  FAIL ") + label, flush=True)
+    if not cond:
+        failures.append(label)
+
+
+def call(method, path, body=None, auth=True, raw=False):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(BASE + path, data=data, method=method)
+    if body is not None:
+        req.add_header("Content-Type", "application/json")
+    if auth:
+        req.add_header("Authorization", AUTH)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            payload = r.read()
+            if raw or "json" not in (r.headers.get("Content-Type") or ""):
+                return r.status, payload, r.headers
+            return r.status, json.loads(payload or b"null"), r.headers
+    except urllib.error.HTTPError as e:
+        payload = e.read()
+        try:
+            return e.code, json.loads(payload), e.headers
+        except Exception:
+            return e.code, payload, e.headers
+
+
+def expected(key, size):
+    seed = hashlib.sha256(key.encode()).digest()
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def wait_job(states=("completed", "failed", "cancelled"), timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        _, j, _ = call("GET", "/api/download/status")
+        if j["state"] in states:
+            return j
+        time.sleep(0.2)
+    raise TimeoutError(f"job did not reach {states}: {j}")
+
+
+def read(*parts):
+    with open(os.path.join(DL, *parts), "rb") as f:
+        return f.read()
+
+
+def tree():
+    out = []
+    for root, _, files in os.walk(DL):
+        for f in files:
+            out.append(os.path.relpath(os.path.join(root, f), DL).replace(os.sep, "/"))
+    return sorted(out)
+
+
+def main():
+    env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
+               SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}",
+               SAVERR_USER="admin", SAVERR_PASSWORD="s3cret", RUST_LOG="warn")
+    procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "mock_plex.py"), str(MOCK_PORT)],
+                                  stdout=subprocess.DEVNULL))
+    procs.append(subprocess.Popen([BIN], env=env))
+    for url in (f"http://127.0.0.1:{MOCK_PORT}/__stats", f"{BASE}/healthz"):
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(url, timeout=1)
+                break
+            except Exception:
+                time.sleep(0.1)
+        else:
+            raise RuntimeError(f"{url} did not come up")
+
+    print("[auth & static]")
+    check(call("GET", "/api/status", auth=False)[0] == 401, "API requires login when SAVERR_USER is set")
+    check(call("GET", "/healthz", auth=False)[0] == 200, "/healthz is open")
+    code, body, hdr = call("GET", "/", raw=True)
+    check(code == 200 and b"Saverr" in body, "index.html served")
+    check("default-src 'self'" in (hdr.get("Content-Security-Policy") or ""), "CSP header present")
+    for img in ("plex-logo.png", "loading.png", "settings.png", "favicon.ico"):
+        c, b, h = call("GET", "/img/" + img, raw=True)
+        check(c == 200 and len(b) > 100, f"image served: {img} ({h.get('Content-Type')})")
+    check(call("GET", "/../../etc/passwd", raw=True)[0] in (400, 404), "path traversal on static files rejected")
+
+    print("[settings & plex.tv sign-in]")
+    _, st, _ = call("GET", "/api/status")
+    check(st["configured"] is False and "not fully configured" in st["message"], "starts unconfigured")
+    _, pin, _ = call("POST", "/api/auth/pin")
+    check(pin["code"] == "ABCD1234" and "app.plex.tv/auth" in pin["auth_url"], "PIN created with auth URL")
+    linked = False
+    for _ in range(5):
+        _, r, _ = call("GET", f"/api/auth/pin/check?id={pin['id']}&code={pin['code']}")
+        if r["linked"]:
+            linked = True
+            check(r["user"] == "tester", "PIN linked, username resolved")
+            break
+    check(linked, "PIN eventually approved")
+    _, s, _ = call("GET", "/api/settings")
+    check(s["has_user_token"] and "user_token" not in s and "server_token" not in s, "tokens never exposed to the browser")
+    _, sv, _ = call("GET", "/api/servers")
+    check(len(sv["servers"]) == 1 and sv["servers"][0]["name"] == "Mock Plex", "server list (players filtered out)")
+    check("access_token" not in json.dumps(sv), "server access token not exposed")
+    code, s, _ = call("POST", "/api/servers/select", {"id": "mock-machine-id", "connection": 0})
+    check(code == 200 and s["configured"] and s["server"] == f"127.0.0.1:{MOCK_PORT}", "server selected and saved")
+    check(call("GET", "/api/servers/test")[1].get("ok") is True, "test connection ok")
+    check(call("POST", "/api/auth/token", {"token": "bogus"})[0] == 502, "bad manual token rejected")
+    check(call("POST", "/api/settings", {"server": "evil.com/x?y"})[0] == 400, "malformed server rejected")
+    perms = oct(os.stat(os.path.join(CFG, "settings.json")).st_mode & 0o777)
+    check(perms == "0o600", f"settings.json is owner-only ({perms})")
+
+    print("[search]")
+    _, r, _ = call("GET", "/api/search?type=movie&q=the%20matrix")
+    check([i["title"] for i in r["items"]] == ["The Matrix"], "'the matrix' finds The Matrix (article stripped)")
+    _, r, _ = call("GET", "/api/search?type=movie&q=inception")
+    check(len(r["items"]) == 1 and r["items"][0]["year"] == 2010 and r["items"][0]["content_rating"] == "PG-13", "movie metadata mapped")
+    _, r, _ = call("GET", "/api/search?type=movie&q=2001")
+    check(len(r["items"]) == 1, "digit search uses the # index")
+    _, r, _ = call("GET", "/api/search?type=show&q=breaking")
+    check(len(r["items"]) == 1 and r["items"][0]["id"] == "20", "TV search")
+    _, r, _ = call("GET", "/api/search?type=artist&q=daft")
+    check(len(r["items"]) == 1 and r["items"][0]["id"] == "30", "artist search")
+    _, r, _ = call("GET", "/api/search?type=movie&q=zzzz")
+    check(r["items"] == [], "no results -> empty list")
+    check(call("GET", "/api/search?type=movie&q=%20")[0] == 400, "empty query rejected")
+    _, r, _ = call("GET", "/api/children?id=20")
+    check([i["title"] for i in r["items"]] == ["Season 1", "Season 2"], "seasons list hides Plex 'All episodes' pseudo entry")
+    _, r, _ = call("GET", "/api/children?id=21")
+    check([i["index"] for i in r["items"]] == [1, 2], "episodes of a season")
+    check(call("GET", "/api/children?id=../x")[0] == 400, "non-numeric id rejected")
+    c, img, h = call("GET", "/api/thumb?id=10", raw=True)
+    check(c == 200 and h.get("Content-Type") == "image/png", "thumbnail proxied")
+
+    print("[download: single movie]")
+    check(call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "11"})[0] == 200, "start movie download")
+    j = wait_job()
+    check(j["state"] == "completed", f"movie completed ({j['state']} {j['message']})")
+    name = "The Matrix Reloaded 1080p.mkv"
+    check(name in tree(), f"file name sanitised -> {name}")
+    check(read(name) == expected("/library/parts/101/1/Matrix.mkv", 150_000), "file content byte-exact")
+    check(not [f for f in tree() if f.endswith(".part")], "no .part files left")
+
+    print("[download: failure modes]")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "14"})
+    j = wait_job()
+    check(j["state"] == "failed" and "File not found" in j["message"], f"404 -> failed with message ({j['message']})")
+    check(call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "../../x"})[0] == 400, "bad id rejected")
+    check(call("POST", "/api/download", {"media_type": "movie", "scope": "all", "id": "10"})[0] == 200, "movie+all accepted for planning")
+    j = wait_job()
+    check(j["state"] == "failed", "movie with scope=all fails cleanly")
+
+    print("[download: TV season, then everything]")
+    call("POST", "/api/download", {"media_type": "show", "scope": "season", "id": "21"})
+    j = wait_job()
+    check(j["state"] == "completed" and j["files_done"] == 2 and j["unit"] == "Episodes", f"season done ({j['files_done']} files)")
+    want = ["Breaking Bad/Season 1/S01E01 HD.mkv", "Breaking Bad/Season 1/S01E02.mkv"]
+    check([f for f in tree() if f.startswith("Breaking")] == want, "Show/Season folder layout")
+    call("POST", "/api/download", {"media_type": "show", "scope": "season", "id": "21"})
+    j = wait_job()
+    check(j["state"] == "completed" and j["files_total"] == 0 and j["skipped"] == 2, "re-download skips existing files")
+    call("POST", "/api/download", {"media_type": "show", "scope": "all", "id": "20"})
+    j = wait_job()
+    check(j["state"] == "completed" and j["files_done"] == 1 and j["skipped"] == 2, f"all seasons fetches only missing ({j['files_done']} new, {j['skipped']} skipped)")
+    check("Breaking Bad/Season 2/S02E01.mkv" in tree(), "season 2 episode present")
+
+    print("[download: music]")
+    call("POST", "/api/download", {"media_type": "artist", "scope": "all", "id": "30"})
+    j = wait_job()
+    check(j["state"] == "completed" and j["files_done"] == 3 and j["unit"] == "Tracks", "all albums done")
+    check("Daft Punk/Discovery/02 Aerodynamic.mp3" in tree() and "Daft Punk/Homework/01 Revolution 909.mp3" in tree(), "Artist/Album folder layout")
+    check(read("Daft Punk", "Homework", "01 Revolution 909.mp3") == expected("/library/parts/3210/1/t3.mp3", 22_000), "track content byte-exact")
+
+    print("[pause / resume]")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    for _ in range(50):
+        _, j, _ = call("GET", "/api/download/status")
+        if j["state"] == "transferring" and j["bytes_done"] > 50_000:
+            break
+        time.sleep(0.1)
+    check(call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "10"})[0] == 409, "second download while active -> 409")
+    check(call("POST", "/api/download/pause")[0] == 200, "pause accepted")
+    j = wait_job(("paused",), 10)
+    frozen = j["bytes_done"]
+    time.sleep(1.0)
+    _, j2, _ = call("GET", "/api/download/status")
+    check(j2["state"] == "paused" and j2["bytes_done"] == frozen and 0 < frozen < 2_000_000, f"paused and frozen at {frozen} bytes")
+    part_files = [f for f in tree() if f.endswith(".part")]
+    check(len(part_files) == 1, f"partial file kept while paused: {part_files}")
+    check(call("POST", "/api/download/resume")[0] == 200, "resume accepted")
+    j = wait_job()
+    check(j["state"] == "completed", f"resumed download completed ({j['state']} {j['message']})")
+    check(read("slow-movie.mkv") == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000), "resumed file byte-exact (Range worked)")
+    _, stats, _ = call("GET", "/api/status")  # keep session alive
+    ranges = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__stats").read())["ranges"]
+    check(any(r > 0 for r in ranges), f"server saw a Range request at offset {ranges}")
+
+    print("[cancel]")
+    os.remove(os.path.join(DL, "slow-movie.mkv"))
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    for _ in range(50):
+        _, j, _ = call("GET", "/api/download/status")
+        if j["state"] == "transferring" and j["bytes_done"] > 20_000:
+            break
+        time.sleep(0.1)
+    check(call("POST", "/api/download/cancel")[0] == 200, "cancel accepted")
+    j = wait_job()
+    check(j["state"] == "cancelled", "job cancelled")
+    check("slow-movie.mkv" not in tree() and not [f for f in tree() if f.endswith(".part")], "partial file deleted on cancel")
+    check(call("POST", "/api/download/cancel")[0] == 409, "cancel with nothing running -> 409")
+
+    print("[logging toggle]")
+    call("POST", "/api/settings", {"logging": True})
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "14"})
+    wait_job()
+    time.sleep(0.3)
+    log = os.path.join(CFG, "saverrLog.txt")
+    check(os.path.exists(log) and "download failed" in open(log).read(), "debug logging writes saverrLog.txt")
+
+    print(f"\n{checks - len(failures)}/{checks} checks passed")
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    traceback.print_exc()
+    failures.append(f"exception: {e}")
+finally:
+    for p in procs:
+        p.terminate()
+    for p in procs:
+        try:
+            p.wait(5)
+        except Exception:
+            p.kill()
+    shutil.rmtree(tmp, ignore_errors=True)
+sys.exit(1 if failures else 0)
