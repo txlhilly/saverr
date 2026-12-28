@@ -90,12 +90,18 @@ python3 tests/smoke_test.py target/release/saverr    # end-to-end API test again
 
 ## AI disclosure
 
-This project was created with the help of AI. In brief:
+This project was created with significant help from AI. In brief:
 
-- **What the AI did.** Anthropic's Claude (used through the Claude desktop app) read the original PowerShell script and then wrote the Rust code, the web interface, the Docker files, the test suites and this documentation, working from requirements I gave it: rebuild in Rust for portability, keep the core features, use standard image files instead of embedded ones, provide a web UI, and ship as a Docker container. Later changes, such as the TV Shows dropdown labels and per-media-type download folders, were also made this way.
-- **What I did.** I set the requirements and made the design decisions (for example, server-side downloads, plex.tv PIN sign-in and optional web UI login), reviewed the results, ran the application and reported problems. I tested movie downloads against my own Plex server and built the Docker image on my own hardware.
-- **How it was checked.** The AI ran unit tests and automated end-to-end tests (API and web UI) against a mock Plex server it also wrote, which is described under [Development](#development). Those tests are not the same as testing against a real Plex Media Server. TV and music downloads, pause/resume, multi-file jobs and some other features have had less real-world testing than movie downloads.
-- **What it is not.** The code has not had an independent human code review or a professional security audit. Treat it accordingly: run it on a trusted network, enable the web UI login, and review the code before relying on it for anything important.
+- **What the AI did.** Anthropic's Claude analyzed the original PowerShell script and then wrote the Rust code, the web interface, the Docker files, the test suites and this documentation, working from requirements I gave it:
+  - rebuild in Rust for portability,
+  - keep the core features,
+  - use standard image files instead of embedded ones,
+  - provide a web UI, and
+  - deployed as a Docker container.
+  
+  Later changes, such as the TV Shows dropdown labels and per-media-type download folders, were also made this way.
+- **What I did.** I set the requirements and made the design decisions (for example, server-side downloads, plex.tv PIN sign-in and optional web UI login), reviewed the results, ran/tested the application against a live local Plex server with a remote source, and reported problems.
+- **What it is not.** The code has not had an exhaustive independent human code review or a professional security audit. Treat it accordingly: run it on a trusted network, enable the web UI login, and review the code before relying on it for anything important.
 
 AI-generated code can contain mistakes. The software is provided "as is", without warranty, as described in the [License](LICENSE). Bug reports and fixes are welcome.
 
@@ -104,4 +110,4 @@ AI-generated code can contain mistakes. The software is provided "as is", withou
 Released under the [MIT License](LICENSE). The license keeps the original copyright notice (c) 2019 ninthwalker alongside this project's.
 
 - **Original project:** [ninthwalker/saverr](https://github.com/ninthwalker/saverr) by ninthwalker. This rewrite follows its workflow and feature set and reuses its interface images (`static/img/`). The original is unmaintained; for a feature-rich, actively developed alternative see [PlexRipper](https://github.com/PlexRipper/PlexRipper).
-- **Plex trademark:** "Plex" and the Plex logo (`static/img/plex-logo.png`) belong to Plex, Inc. They are used here only to identify the service this tool connects to, as in the original. This project is not affiliated with Plex. If you redistribute it widely, consider replacing that image with your own icon.
+- **Plex trademark:** "Plex" and the Plex logo (`static/img/plex-logo.png`) belong to Plex, Inc. They are used here only to identify the service this tool connects to, as in the original. This project is not affiliated with Plex.
