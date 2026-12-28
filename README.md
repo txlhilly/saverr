@@ -3,10 +3,12 @@
 Browse a Plex server from your browser and save movies, TV shows and music to disk.
 A portable rewrite of [ninthwalker/saverr](https://github.com/ninthwalker/saverr): a single ~6 MB Rust binary with a web UI, shipped as a Docker image.
 
+> **Unofficial.** This is an independent Rust/Docker rewrite of ninthwalker's PowerShell project (MIT licensed, no longer maintained). It is not affiliated with or endorsed by the original author or by Plex. See [License and credits](#license-and-credits).
+
 ## Quick start
 
 ```bash
-cp .env.example .env        # optional: set SAVERR_USER / SAVERR_PASSWORD, PUID / PGID, DOWNLOAD_DIR
+cp example.env .env        # optional: set SAVERR_USER / SAVERR_PASSWORD, PUID / PGID, DOWNLOAD_DIR
 docker compose up -d --build
 ```
 
@@ -76,3 +78,10 @@ python3 tests/smoke_test.py target/release/saverr    # end-to-end API test again
 - Verified against a mock Plex server built from the documented JSON API, not against a live Plex Media Server. If your server returns something unexpected, enable **Debug logging** and check `saverrLog.txt`.
 - The Dockerfile and compose file were written but not built in the authoring environment (no Docker available there). The Rust binary, tests and UI were all built and run.
 - Plex relay connections are listed but are bandwidth-limited by Plex; prefer a local or direct remote connection.
+
+## License and credits
+
+Released under the [MIT License](LICENSE). The license keeps the original copyright notice (c) 2019 ninthwalker alongside this project's.
+
+- **Original project:** [ninthwalker/saverr](https://github.com/ninthwalker/saverr) by ninthwalker. This rewrite follows its workflow and feature set and reuses its interface images (`static/img/`). The original is unmaintained; for a feature-rich, actively developed alternative see [PlexRipper](https://github.com/PlexRipper/PlexRipper).
+- **Plex trademark:** "Plex" and the Plex logo (`static/img/plex-logo.png`) belong to Plex, Inc. They are used here only to identify the service this tool connects to, as in the original. This project is not affiliated with Plex. If you redistribute it widely, consider replacing that image with your own icon.
