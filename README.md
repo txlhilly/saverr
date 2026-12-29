@@ -8,48 +8,61 @@ A portable rewrite of [ninthwalker/saverr](https://github.com/ninthwalker/saverr
 ## Quick start
 
 ```bash
-cp example.env .env        # optional: set SAVERR_USER / SAVERR_PASSWORD, PUID / PGID, DOWNLOAD_DIR
+cp example.env .env        # optional: login for the web UI, your user id, and the host download folder
 docker compose up -d --build
 ```
 
-Open <http://localhost:9393>, click the gear icon, then:
+Nothing in `.env` is required. Open <http://localhost:9393>, click the gear icon, then:
 
 1. **Link with Plex**: opens plex.tv, you approve, done. No password is typed into Saverr. (Or paste an account token under "Use a token instead".)
 2. **List Servers**, pick one, **Use**. (Or enter `host:port` manually.)
 3. **Test connection**, close the dialog, and search.
 
-Downloads land in the `/downloads` volume (`./downloads` by default).
+## Where downloaded files go
 
-Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DOWNLOAD_DIR=./downloads` set.
+```
+Your server (host)                   Inside the container
+./downloads  ── mounted as ───────>  /downloads              default download folder
+                                      ├─ movies/             finished movies         (default, changeable)
+                                      ├─ tv-shows/           finished TV shows       (default, changeable)
+                                      ├─ albums/             finished music          (default, changeable)
+                                      └─ incomplete/         unfinished downloads    (automatic, hidden from the UI)
+```
+
+You do not have to configure anything for this layout. The three subfolders are created automatically.
+
+The only thing to choose is `DOWNLOAD_DIR` in `.env`: the folder **on your server** that is mounted into the container as `/downloads` (the left side of `${DOWNLOAD_DIR:-./downloads}:/downloads` in `docker-compose.yml`). Inside the container the paths are fixed.
+
+### Changing the media folders (optional)
+
+In Saverr, open Settings and expand **Folders per media type**. Each box already shows the full folder that is being used.
+
+| You want | Do this |
+|---|---|
+| The defaults (`/downloads/movies`, `/downloads/tv-shows`, `/downloads/albums`) | Nothing |
+| A different folder name | Type the folder name (`films`) or the full path (`/downloads/films`) and click **Save folders** |
+| Save straight into `/downloads` with no subfolder | Type `/downloads` |
+| Go back to the default | Clear the box and click **Save folders** |
+| A different disk or host folder for a media type (for example the folder Radarr watches) | In `docker-compose.yml`, add a volume that mounts it at the matching path, such as `/srv/media/movies:/downloads/movies`. If you use the default names, no change in Settings is needed. |
+
+- Folders must be inside `/downloads`; paths that leave it (`..`, `/etc`) are rejected, and the name `incomplete` is reserved.
+- Missing folders are created automatically, as the same non-root user the container runs as, so they are owned by that user (mode 755). If a parent folder is not writable by that user you get a clear error.
+- TV and music downloads keep their layout, for example `/downloads/tv-shows/Show/Season 1/`.
+- Like SABnzbd, unfinished files are kept apart from finished ones (in `incomplete/`) and moved into the final folder only when complete, so Radarr, Sonarr or a media server only ever see finished files. If the final folder is a separate volume from `/downloads`, the file is copied across instead of renamed, which takes longer for very large files; the copy uses a temporary name so nothing half-written appears under the final name.
+- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them.
 
 ## Configuration
 
+Everything is set in `.env` (copy `example.env`) or `docker-compose.yml`. All of it is optional:
+
 | Variable | Default | Purpose |
 |---|---|---|
-| `SAVERR_PORT` / `SAVERR_BIND` | `9393` / `0.0.0.0` | Listen address |
-| `SAVERR_CONFIG_DIR` | `/config` | `settings.json` (holds Plex tokens, mode 0600) and `saverrLog.txt` |
-| `SAVERR_DOWNLOAD_DIR` | `/downloads` | Where files are saved |
-| `SAVERR_USER` + `SAVERR_PASSWORD` | unset | Enables HTTP Basic login for the whole UI. Set both or neither |
-| `SAVERR_PLEX_TV_URL` | `https://plex.tv` | Override for testing |
-| `RUST_LOG` | `info` | Log level (`docker logs saverr`) |
+| `DOWNLOAD_DIR` | `./downloads` | Folder on your server that is mounted at `/downloads` |
+| `SAVERR_USER` + `SAVERR_PASSWORD` | empty | Require a login for the web UI. Set both or neither |
+| `PUID` / `PGID` | `1000` / `1000` | The host user the container runs as, so files are owned by you (`id -u`, `id -g`) |
+| `SAVERR_VERSION` | `latest` | Docker image tag |
 
-### Download folders
-
-Modelled on SABnzbd: unfinished files are kept apart from finished ones, so other apps (Radarr, Sonarr, a media server) only ever see complete files.
-
-| Folder | Default | Notes |
-|---|---|---|
-| Default download folder | `/downloads` | Set by the compose volume or `SAVERR_DOWNLOAD_DIR`. Shown read-only in Settings. |
-| Movies | `/downloads/movies` | Editable in Settings |
-| TV Shows | `/downloads/tv-shows` | Editable in Settings |
-| Albums | `/downloads/albums` | Editable in Settings (used for the Artists media type) |
-| Incomplete | `/downloads/incomplete` | Automatic and not configurable. Files stay here as `.part` files until finished, then move to their final folder. |
-
-- Missing folders are created automatically, as the same non-root user the container runs as, so they have that user's ownership (mode 755). If a parent folder is not writable by that user you get a clear error instead.
-- Folders must be inside the default download folder; `..` and outside paths are rejected, and `incomplete` is reserved. Leave a field blank to save straight into the default folder.
-- TV and music downloads keep their layout under the folder, for example `/downloads/tv-shows/Show/Season 1/`.
-- To send a media type to its own host folder, mount it at the matching path in `docker-compose.yml` (commented examples are included), for example `./media/movies:/downloads/movies`. If a folder is a separate volume from `/downloads`, a finished file is copied across instead of renamed, which takes longer for very large files. The copy is staged under a temporary name, so nothing half-written ever appears under the final name.
-- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them.
+To change the web UI port, edit `ports:` in `docker-compose.yml` (the number before the colon). The app always listens on 9393 inside the container, keeps its settings in `/config`, and saves to `/downloads`; those are fixed. To see more detail in the logs, uncomment `RUST_LOG: debug` in the compose file and run `docker compose logs -f saverr`.
 
 **Security.** Anyone who can open the UI can browse your Plex library and write files to your download folder. If the port is reachable by anyone you do not trust, set `SAVERR_USER`/`SAVERR_PASSWORD` and put it behind HTTPS (a reverse proxy), because Basic auth is sent in clear text over plain HTTP. Tokens are never sent to the browser; thumbnails are proxied through the server. The container runs as a non-root user with a read-only root filesystem.
 
@@ -60,7 +73,7 @@ Modelled on SABnzbd: unfinished files are kept apart from finished ones, so othe
 | WinForms window, 3 radio buttons, combo boxes | Web UI with the same flow: Movies / TV Shows / Artists, search, results, Season/Episode or Album/Track, info panel, thumbnail |
 | Base64 images embedded in the script | Real files in `static/img/` (`plex-logo.png`, `loading.png`, `settings.png`, `favicon.ico`), extracted unchanged from the original |
 | Search by first letter, strip leading "The"/"A" | Same, plus digits (`#` index) and a full-scan fallback |
-| "All Seasons" (Plex's "All episodes") / "All Episodes" / "All Albums" / "All Tracks" bulk downloads | Same, same folder layout: `Show/Season N/file`, `Artist/Album/file`; single items go to the root |
+| "All Seasons" (Plex's "All episodes") / "All Episodes" / "All Albums" / "All Tracks" bulk downloads | Same, same layout under the media folder: `Show/Season N/file`, `Artist/Album/file`; single items go straight into it |
 | Skip files that already exist in bulk jobs | Same, and the UI reports how many were skipped |
 | Windows BITS transfer, pause/resume/cancel, ETA | Built-in downloader: real pause/resume via HTTP `Range`, cancel deletes partial files and keeps finished ones, progress, speed, ETA, empty-folder cleanup |
 | 30 s timeout waiting for a download to start; 404 message | Same (plus a 60 s stall timeout) |
@@ -68,7 +81,7 @@ Modelled on SABnzbd: unfinished files are kept apart from finished ones, so othe
 | `plex.tv/pms/servers` and an `ipinfo.io` lookup to guess local vs remote | `plex.tv/api/v2/resources`; you pick the connection (local / remote / relay). No third-party lookup |
 | "SSL Required" checkbox (HTTPS + ignore cert errors) | Same checkbox, same meaning, applied immediately (no restart) |
 | "Debug logging" to `saverrLog.txt` | Same, in the config folder; errors always go to the container log |
-| Folder picker for download path | Default folder is the container volume (or `SAVERR_DOWNLOAD_DIR`), with editable Movies / TV Shows / Albums subfolders and an automatic `incomplete` staging folder (see [Download folders](#download-folders)) |
+| Folder picker for download path | Default folder is the mounted `/downloads` volume, with editable Movies / TV Shows / Albums subfolders and an automatic `incomplete` staging folder (see [Where downloaded files go](#where-downloaded-files-go)) |
 | `saverrSettings.xml` (Clixml) | `settings.json` |
 | 200-file BITS job limit | Removed (it was a BITS limitation) |
 | Blocks closing the app mid-download | Not needed. A page refresh re-attaches to the running download. Stopping the container keeps `.part` files, and the next download of the same item resumes from them |
@@ -80,12 +93,14 @@ Not carried over: the original's artist code path contained unused leftovers (`$
 ## Development
 
 ```bash
-cargo test                                           # unit tests
-cargo build --release
-python3 tests/smoke_test.py target/release/saverr    # end-to-end API test against tests/mock_plex.py (62 checks)
+cargo test                                            # unit tests
+cargo build --release --features dev-overrides        # testing build, see below
+python3 tests/smoke_test.py target/release/saverr     # end-to-end API test against tests/mock_plex.py (91 checks)
 ```
 
 `tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files). `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
+
+The `dev-overrides` cargo feature exists only so the tests can point the app at temporary folders, another port and the mock plex.tv. The normal build, including the Docker image, ignores those settings; it always uses `/config`, `/downloads` and port 9393.
 
 ### API (used by the UI)
 

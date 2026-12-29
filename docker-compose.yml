@@ -15,15 +15,17 @@ services:
     volumes:
       - ./config:/config                         # settings.json (Plex tokens) and saverrLog.txt
       - ${DOWNLOAD_DIR:-./downloads}:/downloads  # default folder: where media is saved
-      # Finished downloads go to /downloads/movies, /downloads/tv-shows and /downloads/albums (the names
-      # can be changed in Saverr > Settings). Unfinished files are kept in /downloads/incomplete until done.
-      # Optional: give a media type its own host folder (for example the one Radarr/Sonarr watch) by
-      # mounting it at the matching path below. Use a different host folder for each, not a subfolder of
-      # DOWNLOAD_DIR. Note: if a folder is a separate volume from /downloads, finished files are copied
-      # across rather than renamed, which takes longer for large files.
-      # - ${MOVIES_DIR:-./media/movies}:/downloads/movies
-      # - ${TV_DIR:-./media/tv-shows}:/downloads/tv-shows
-      # - ${ALBUMS_DIR:-./media/albums}:/downloads/albums
+      # Finished downloads are saved in /downloads/movies, /downloads/tv-shows and /downloads/albums
+      # (created automatically); unfinished files wait in /downloads/incomplete. Nothing more is needed.
+      #
+      # OPTIONAL: to put one media type on a different disk or host folder (for example the folder Radarr
+      # or Sonarr watches), uncomment a line and change the part BEFORE the colon to your host folder.
+      # Keep the part after the colon exactly as shown.
+      # - /srv/media/movies:/downloads/movies
+      # - /srv/media/tv-shows:/downloads/tv-shows
+      # - /srv/media/albums:/downloads/albums
+      # (If such a folder is a separate volume from /downloads, finished files are copied across instead
+      # of renamed, which takes longer for very large files.)
     restart: unless-stopped
     read_only: true
     tmpfs: ["/tmp"]

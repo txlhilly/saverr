@@ -1,7 +1,11 @@
 #!/usr/bin/env python3
 """End-to-end test: starts mock_plex.py and the saverr binary, then drives the HTTP API.
 
-    python3 tests/smoke_test.py /path/to/saverr-binary
+The binary must be built with the testing-only switch, which lets this script point the app at
+temporary folders, another port and the mock plex.tv (the normal build ignores those variables):
+
+    cargo build --release --features dev-overrides
+    python3 tests/smoke_test.py target/release/saverr
 """
 import base64
 import hashlib
@@ -87,6 +91,10 @@ def main():
     env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
                SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}",
                SAVERR_USER="admin", SAVERR_PASSWORD="s3cret", RUST_LOG="warn")
+    # Older versions wrote the three folder fields as empty strings on every settings save.
+    os.makedirs(CFG, exist_ok=True)
+    with open(os.path.join(CFG, "settings.json"), "w") as f:
+        json.dump({"movie_path": "", "show_path": "", "artist_path": "", "client_id": "legacy"}, f)
     procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "mock_plex.py"), str(MOCK_PORT)],
                                   stdout=subprocess.DEVNULL))
     procs.append(subprocess.Popen([BIN], env=env))
@@ -98,7 +106,7 @@ def main():
             except Exception:
                 time.sleep(0.1)
         else:
-            raise RuntimeError(f"{url} did not come up")
+            raise RuntimeError(f"{url} did not come up (was the binary built with --features dev-overrides?)")
 
     print("[auth & static]")
     check(call("GET", "/api/status", auth=False)[0] == 401, "API requires login when SAVERR_USER is set")
@@ -140,7 +148,8 @@ def main():
     print("[default folders and incomplete staging]")
     _, s, _ = call("GET", "/api/settings")
     check(s["paths"] == {"movie": DL + "/movies", "show": DL + "/tv-shows", "artist": DL + "/albums"},
-          "defaults are movies, tv-shows and albums")
+          "legacy settings with empty folder values still resolve to movies, tv-shows and albums")
+    check(s["defaults"] == s["paths"], "UI is told the defaults so it can show them")
     check(all(os.path.isdir(os.path.join(DL, d)) for d in ("movies", "tv-shows", "albums", "incomplete")),
           "folders created automatically at startup")
     check("incomplete" not in json.dumps(s), "incomplete folder is not exposed in settings")
@@ -168,8 +177,10 @@ def main():
     call("POST", "/api/download", {"media_type": "artist", "scope": "season", "id": "31"})
     j = wait_job()
     check(j["state"] == "completed" and "albums/Daft Punk/Discovery/01 One More Time.mp3" in tree(), "music lands in albums/Artist/Album")
-    # From here on the older tests expect files directly in the download root.
-    call("POST", "/api/settings", {"movie_path": "", "show_path": "", "artist_path": ""})
+    # From here on the older tests expect files directly in the download root, which is chosen
+    # explicitly by entering the download folder itself.
+    code, s, _ = call("POST", "/api/settings", {"movie_path": DL, "show_path": DL, "artist_path": DL})
+    check(code == 200 and s["paths"] == {"movie": DL, "show": DL, "artist": DL}, "entering the download folder itself selects the root")
     for d in ("movies", "tv-shows", "albums"):
         shutil.rmtree(os.path.join(DL, d))
     shutil.rmtree(os.path.join(DL, "custom"))
@@ -275,11 +286,11 @@ def main():
 
     print("[per-media-type folders]")
     _, s, _ = call("GET", "/api/settings")
-    check(s["paths"] == {"movie": "", "show": "", "artist": ""}, "no folders mapped by default")
+    check(s["paths"] == {"movie": DL, "show": DL, "artist": DL}, "all types currently set to the root")
     for bad in ("../outside", "/etc", "a/../../b", DL + "/../x"):
         code, body, _ = call("POST", "/api/settings", {"movie_path": bad})
         check(code == 400, f"folder '{bad.replace(DL, '<dl>')}' rejected")
-    check(call("GET", "/api/settings")[1]["paths"]["movie"] == "", "rejected value was not saved")
+    check(call("GET", "/api/settings")[1]["paths"]["movie"] == DL, "rejected value was not saved")
     code, s, _ = call("POST", "/api/settings", {"movie_path": "movies", "show_path": DL + "/tv-shows"})
     check(code == 200 and s["paths"]["movie"] == DL + "/movies" and s["paths"]["show"] == DL + "/tv-shows",
           "relative and absolute folder forms both accepted")
@@ -293,13 +304,15 @@ def main():
     check(j["state"] == "completed" and "tv-shows/Breaking Bad/Season 2/S02E01.mkv" in tree(), "bulk download nests under the mapped folder")
     call("POST", "/api/download", {"media_type": "artist", "scope": "item", "id": "311"})
     wait_job()
-    check("01 One More Time.mp3" in tree(), "unmapped Artists falls back to the default folder")
-    call("POST", "/api/settings", {"movie_path": "", "show_path": ""})
-    check(call("GET", "/api/settings")[1]["paths"] == {"movie": "", "show": "", "artist": ""}, "blank clears a mapping")
-    os.remove(os.path.join(DL, "2001.mkv")) if os.path.exists(os.path.join(DL, "2001.mkv")) else None
+    check("01 One More Time.mp3" in tree(), "Artists set to the root saves directly in the download folder")
+    code, s, _ = call("POST", "/api/settings", {"movie_path": "", "show_path": "   "})
+    check(code == 200 and s["paths"]["movie"] == DL + "/movies" and s["paths"]["show"] == DL + "/tv-shows",
+          "a blank box restores that type's default folder")
+    check(s["paths"]["artist"] == DL, "other types are unaffected")
+    os.remove(os.path.join(DL, "movies", "2001.mkv"))
     call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "13"})
     wait_job()
-    check("2001.mkv" in tree(), "cleared mapping saves to the default folder again")
+    check("movies/2001.mkv" in tree(), "after restoring the default, movies save to /downloads/movies again")
 
     print("[logging toggle]")
     call("POST", "/api/settings", {"logging": True})

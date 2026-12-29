@@ -395,8 +395,10 @@ async function loadSettings() {
   for (const t of ['movie', 'show', 'artist']) {
     const el = $('path-' + t);
     el.value = s.paths[t];
-    el.placeholder = s.download_dir;
+    el.placeholder = s.defaults[t];
   }
+  // Open the section only when something has been changed from the defaults.
+  $('folders').open = ['movie', 'show', 'artist'].some((t) => s.paths[t] !== s.defaults[t]);
   $('opt-ssl').checked = s.ssl;
   $('opt-log').checked = s.logging;
   $('settings-version').textContent = `Ver. ${s.version}`;

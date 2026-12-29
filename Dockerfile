@@ -47,10 +47,6 @@ FROM scratch
 COPY --from=build /rootfs-dirs/ /
 COPY --from=build /rootfs/saverr /saverr
 
-ENV SAVERR_PORT=9393 \
-    SAVERR_CONFIG_DIR=/config \
-    SAVERR_DOWNLOAD_DIR=/downloads
-
 # scratch has no /etc/passwd, so the user must be numeric.
 USER 10001:10001
 VOLUME ["/config", "/downloads"]

@@ -122,21 +122,51 @@ fn settings_json(st: &AppState) -> Value {
         "has_server_token": !s.server_token.is_empty(),
         "configured": s.is_configured(),
         "download_dir": st.cfg.download_dir.to_string_lossy(),
-        // Per-type folders as full paths; empty string = not mapped (uses download_dir).
+        // Where each media type is really saved (full paths, always set), and the built-in defaults.
         "paths": {
-            "movie": full_path(&st.cfg.download_dir, &s.movie_path),
-            "show": full_path(&st.cfg.download_dir, &s.show_path),
-            "artist": full_path(&st.cfg.download_dir, &s.artist_path),
+            "movie": download_base(&st.cfg.download_dir, &s, MediaType::Movie).to_string_lossy(),
+            "show": download_base(&st.cfg.download_dir, &s, MediaType::Show).to_string_lossy(),
+            "artist": download_base(&st.cfg.download_dir, &s, MediaType::Artist).to_string_lossy(),
+        },
+        "defaults": {
+            "movie": st.cfg.download_dir.join(default_dir(MediaType::Movie)).to_string_lossy(),
+            "show": st.cfg.download_dir.join(default_dir(MediaType::Show)).to_string_lossy(),
+            "artist": st.cfg.download_dir.join(default_dir(MediaType::Artist)).to_string_lossy(),
         },
         "version": VERSION,
     })
 }
 
-fn full_path(root: &std::path::Path, rel: &str) -> String {
+fn default_dir(mt: MediaType) -> &'static str {
+    match mt {
+        MediaType::Movie => crate::config::DEFAULT_MOVIE_DIR,
+        MediaType::Show => crate::config::DEFAULT_SHOW_DIR,
+        MediaType::Artist => crate::config::DEFAULT_ARTIST_DIR,
+    }
+}
+
+/// The subfolder (relative to the download root) that is really used for a media type.
+/// Stored `""` means "default name"; stored `"."` means the root itself.
+fn effective_rel(s: &crate::config::Settings, mt: MediaType) -> String {
+    let stored = match mt {
+        MediaType::Movie => &s.movie_path,
+        MediaType::Show => &s.show_path,
+        MediaType::Artist => &s.artist_path,
+    };
+    match stored.as_str() {
+        "" => default_dir(mt).to_string(),
+        "." => String::new(),
+        other => other.to_string(),
+    }
+}
+
+/// Where a given media type is saved (final folder).
+fn download_base(root: &std::path::Path, s: &crate::config::Settings, mt: MediaType) -> std::path::PathBuf {
+    let rel = effective_rel(s, mt);
     if rel.is_empty() {
-        String::new()
+        root.to_path_buf()
     } else {
-        root.join(rel).to_string_lossy().into_owned()
+        root.join(rel)
     }
 }
 
@@ -164,20 +194,6 @@ pub async fn ensure_download_dirs(root: &std::path::Path, s: &crate::config::Set
     Ok(())
 }
 
-/// Where a given media type is saved: its mapped folder, or the download root.
-fn download_base(root: &std::path::Path, s: &crate::config::Settings, mt: MediaType) -> std::path::PathBuf {
-    let rel = match mt {
-        MediaType::Movie => &s.movie_path,
-        MediaType::Show => &s.show_path,
-        MediaType::Artist => &s.artist_path,
-    };
-    if rel.is_empty() {
-        root.to_path_buf()
-    } else {
-        root.join(rel)
-    }
-}
-
 async fn get_settings(State(st): State<AppState>) -> Json<Value> {
     Json(settings_json(&st))
 }
@@ -190,19 +206,23 @@ struct SettingsUpdate {
     server_token: Option<String>,
     ssl: Option<bool>,
     logging: Option<bool>,
-    /// Per-media-type download folders (inside the download root). Empty string clears the mapping.
+    /// Per-media-type download folders (inside the download root). Blank restores the default.
     movie_path: Option<String>,
     show_path: Option<String>,
     artist_path: Option<String>,
 }
 
-/// Validate an optional folder field against the download root.
+/// Validate an optional folder field against the download root and return what to store:
+/// blank -> `""` (use this media type's default), the download root itself -> `"."`,
+/// anything else -> the validated subfolder.
 fn check_folder(root: &std::path::Path, v: &Option<String>, label: &str) -> Result<Option<String>, ApiError> {
     match v {
         None => Ok(None),
-        Some(s) => crate::util::normalize_subdir(root, s)
-            .map(Some)
-            .map_err(|e| ApiError::bad(format!("{label}: {e}"))),
+        Some(s) if s.trim().is_empty() => Ok(Some(String::new())),
+        Some(s) => {
+            let rel = crate::util::normalize_subdir(root, s).map_err(|e| ApiError::bad(format!("{label}: {e}")))?;
+            Ok(Some(if rel.is_empty() { ".".to_string() } else { rel }))
+        }
     }
 }
 
@@ -246,9 +266,17 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
     let show_path = check_folder(root, &u.show_path, "TV Shows folder")?;
     let artist_path = check_folder(root, &u.artist_path, "Artists folder")?;
     // Create the folders now so a typo or a read-only mount is reported while the user is looking at it.
-    for p in [&movie_path, &show_path, &artist_path].into_iter().flatten().filter(|p| !p.is_empty()) {
-        make_dir(&root.join(p)).await.map_err(ApiError::bad)?;
+    let mut preview = st.settings.get();
+    if let Some(p) = &movie_path {
+        preview.movie_path = p.clone();
     }
+    if let Some(p) = &show_path {
+        preview.show_path = p.clone();
+    }
+    if let Some(p) = &artist_path {
+        preview.artist_path = p.clone();
+    }
+    ensure_download_dirs(root, &preview).await.map_err(ApiError::bad)?;
     st.settings
         .update(|s| {
             if let Some(p) = &movie_path {

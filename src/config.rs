@@ -1,13 +1,20 @@
 //! Runtime configuration (environment) and persisted user settings (JSON file).
 
-use std::net::{IpAddr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
 use anyhow::{bail, Context, Result};
 use serde::{Deserialize, Serialize};
 
-/// Process-level configuration, read once from environment variables.
+/// Fixed locations inside the container. These are not configurable: change the host side of the
+/// volume mounts and the published port in docker-compose.yml instead.
+const CONFIG_DIR: &str = "/config";
+const DOWNLOAD_DIR: &str = "/downloads";
+const PORT: u16 = 9393;
+const PLEX_TV_URL: &str = "https://plex.tv";
+
+/// Process-level configuration.
 #[derive(Debug, Clone)]
 pub struct AppConfig {
     pub bind: SocketAddr,
@@ -23,38 +30,57 @@ fn env_nonempty(key: &str) -> Option<String> {
 }
 
 impl AppConfig {
-    pub fn from_env() -> Result<Self> {
-        let host: IpAddr = env_nonempty("SAVERR_BIND")
-            .unwrap_or_else(|| "0.0.0.0".into())
-            .parse()
-            .context("SAVERR_BIND must be an IP address")?;
-        let port: u16 = env_nonempty("SAVERR_PORT")
-            .unwrap_or_else(|| "9393".into())
-            .parse()
-            .context("SAVERR_PORT must be a port number")?;
-
+    /// The only user-facing settings are the optional web UI login (`SAVERR_USER` / `SAVERR_PASSWORD`).
+    /// Everything else is fixed for the Docker image.
+    pub fn load() -> Result<Self> {
         let ui_user = env_nonempty("SAVERR_USER");
         let ui_pass = std::env::var("SAVERR_PASSWORD").ok().filter(|v| !v.is_empty());
         if ui_user.is_some() != ui_pass.is_some() {
             bail!("Set both SAVERR_USER and SAVERR_PASSWORD to enable login, or neither");
         }
 
-        Ok(Self {
-            bind: SocketAddr::new(host, port),
-            config_dir: PathBuf::from(env_nonempty("SAVERR_CONFIG_DIR").unwrap_or_else(|| "/config".into())),
-            download_dir: PathBuf::from(env_nonempty("SAVERR_DOWNLOAD_DIR").unwrap_or_else(|| "/downloads".into())),
+        #[allow(unused_mut)]
+        let mut cfg = Self {
+            bind: SocketAddr::new(Ipv4Addr::UNSPECIFIED.into(), PORT),
+            config_dir: PathBuf::from(CONFIG_DIR),
+            download_dir: PathBuf::from(DOWNLOAD_DIR),
             ui_user,
             ui_pass,
-            plex_tv_url: env_nonempty("SAVERR_PLEX_TV_URL")
-                .unwrap_or_else(|| "https://plex.tv".into())
-                .trim_end_matches('/')
-                .to_string(),
-        })
+            plex_tv_url: PLEX_TV_URL.to_string(),
+        };
+
+        // Test-only hooks, compiled in with `--features dev-overrides`. The released binary and the
+        // Docker image are built without this feature and ignore these variables entirely.
+        #[cfg(feature = "dev-overrides")]
+        {
+            let host: std::net::IpAddr = env_nonempty("SAVERR_BIND")
+                .unwrap_or_else(|| "0.0.0.0".into())
+                .parse()
+                .context("SAVERR_BIND must be an IP address")?;
+            let port: u16 = env_nonempty("SAVERR_PORT")
+                .map(|p| p.parse())
+                .transpose()
+                .context("SAVERR_PORT must be a port number")?
+                .unwrap_or(PORT);
+            cfg.bind = SocketAddr::new(host, port);
+            if let Some(d) = env_nonempty("SAVERR_CONFIG_DIR") {
+                cfg.config_dir = PathBuf::from(d);
+            }
+            if let Some(d) = env_nonempty("SAVERR_DOWNLOAD_DIR") {
+                cfg.download_dir = PathBuf::from(d);
+            }
+            if let Some(u) = env_nonempty("SAVERR_PLEX_TV_URL") {
+                cfg.plex_tv_url = u.trim_end_matches('/').to_string();
+            }
+            eprintln!("WARNING: built with dev-overrides; environment overrides are active (testing only)");
+        }
+
+        Ok(cfg)
     }
 }
 
 /// User settings. Replaces the original `saverrSettings.xml` (Clixml).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Friendly server name.
@@ -71,9 +97,11 @@ pub struct Settings {
     pub logging: bool,
     /// Stable client identifier sent to plex.tv.
     pub client_id: String,
-    /// Final (completed) folder per media type, stored relative to the download root
-    /// (empty = the root itself). Always validated with `util::normalize_subdir`.
-    /// Defaults: movies, tv-shows, albums. Unfinished files live in `<root>/incomplete`.
+    /// Final (completed) folder per media type, relative to the download root.
+    /// `""` = not customised, use the default (movies / tv-shows / albums).
+    /// `"."` = the user explicitly chose the download root itself.
+    /// Anything else is a validated subfolder (see `util::normalize_subdir`).
+    /// Unfinished files live in `<root>/incomplete`.
     pub movie_path: String,
     pub show_path: String,
     pub artist_path: String,
@@ -84,23 +112,6 @@ pub const DEFAULT_SHOW_DIR: &str = "tv-shows";
 pub const DEFAULT_ARTIST_DIR: &str = "albums";
 /// Reserved subfolder of the download root for in-progress downloads.
 pub const INCOMPLETE_DIR: &str = "incomplete";
-
-impl Default for Settings {
-    fn default() -> Self {
-        Self {
-            name: String::new(),
-            server: String::new(),
-            user_token: String::new(),
-            server_token: String::new(),
-            ssl: false,
-            logging: false,
-            client_id: String::new(),
-            movie_path: DEFAULT_MOVIE_DIR.into(),
-            show_path: DEFAULT_SHOW_DIR.into(),
-            artist_path: DEFAULT_ARTIST_DIR.into(),
-        }
-    }
-}
 
 impl Settings {
     pub fn is_configured(&self) -> bool {

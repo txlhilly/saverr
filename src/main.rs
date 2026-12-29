@@ -40,7 +40,7 @@ fn healthcheck(cfg: &AppConfig) -> i32 {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let cfg = AppConfig::from_env()?;
+    let cfg = AppConfig::load()?;
 
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(healthcheck(&cfg));

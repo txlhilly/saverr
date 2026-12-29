@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // Drives the real web UI (static/index.html + app.js) in jsdom against a running Saverr that
-// is pointed at tests/mock_plex.py. Optional developer test:
+// is pointed at tests/mock_plex.py (build it with --features dev-overrides). Optional developer test:
 //   npm install jsdom   (in any temp dir)   then   NODE_PATH=<dir>/node_modules node tests/ui_smoke.js http://127.0.0.1:18081
 const { JSDOM } = require('jsdom');
 const base = process.argv[2] || 'http://127.0.0.1:18081';
@@ -99,15 +99,24 @@ async function until(fn, ms = 15000) {
   click('btn-settings');
   check(await until(() => $('path-movie').value !== ''), 'settings loaded');
   check($('path-movie').value.endsWith('/movies') && $('path-show').value.endsWith('/tv-shows') && $('path-artist').value.endsWith('/albums'),
-    'folder fields pre-filled: ' + [$('path-movie').value, $('path-show').value, $('path-artist').value].join(', '));
-  check(['path-movie', 'path-show', 'path-artist'].every((id) => !$(id).closest('details')), 'folder fields are not hidden in a collapsed section');
+    'every box shows its real folder: ' + [$('path-movie').value, $('path-show').value, $('path-artist').value].join(', '));
+  check($('path-movie').placeholder === $('path-movie').value, 'placeholder is the default folder');
+  check($('folders').querySelector('summary').textContent === 'Folders per media type' && !$('folders').open, 'collapsible "Folders per media type" section, closed while on defaults');
+  check(/do not need to change anything/i.test($('folders').textContent), 'section says no input is required');
   check(!/incomplete/i.test($('settings').textContent), 'incomplete folder is not mentioned in the UI');
   $('path-show').value = '../escape';
   click('btn-folders');
   check(await until(() => /must be inside|cannot contain/i.test($('folders-status').textContent)), 'bad folder rejected: ' + $('folders-status').textContent);
-  $('path-show').value = 'tv-shows';
+  $('path-show').value = '';
   click('btn-folders');
   check(await until(() => /Folders Saved/.test($('folders-status').textContent)), 'folders saved');
+  check($('path-show').value.endsWith('/tv-shows'), 'clearing a box restores its default: ' + $('path-show').value);
+  $('path-show').value = 'series';
+  click('btn-folders');
+  check(await until(() => $('path-show').value.endsWith('/series')), 'relative name expanded to a full path: ' + $('path-show').value);
+  await sleep(200);
+  $('settings').dispatchEvent(new w.Event('close'));
+  check(await until(() => $('folders').open), 'section opens when a folder differs from the default');
 
   console.log('[xss]');
   check(!/<script(?![^>]*\ssrc=)/i.test(html) && !/\son[a-z]+\s*=/i.test(html) && !/\sstyle\s*=/i.test(html),
