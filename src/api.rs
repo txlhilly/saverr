@@ -140,6 +140,30 @@ fn full_path(root: &std::path::Path, rel: &str) -> String {
     }
 }
 
+/// In-progress files for a final folder live under `<root>/incomplete/<same subfolder>`.
+fn incomplete_for(root: &std::path::Path, base: &std::path::Path) -> std::path::PathBuf {
+    let rel = base.strip_prefix(root).unwrap_or(std::path::Path::new(""));
+    root.join(crate::config::INCOMPLETE_DIR).join(rel)
+}
+
+/// Create a folder if needed. Runs as the container's non-root user, so anything created is owned
+/// by that user (and fails with a clear message if the parent is not writable by it).
+async fn make_dir(path: &std::path::Path) -> Result<(), String> {
+    tokio::fs::create_dir_all(path).await.map_err(|e| {
+        format!("Could not create {}: {e}. Check that the folder is writable by the user the container runs as.", path.display())
+    })
+}
+
+/// Create the default download folder, the hidden incomplete folder and every mapped folder.
+pub async fn ensure_download_dirs(root: &std::path::Path, s: &crate::config::Settings) -> Result<(), String> {
+    make_dir(root).await?;
+    make_dir(&root.join(crate::config::INCOMPLETE_DIR)).await?;
+    for mt in [MediaType::Movie, MediaType::Show, MediaType::Artist] {
+        make_dir(&download_base(root, s, mt)).await?;
+    }
+    Ok(())
+}
+
 /// Where a given media type is saved: its mapped folder, or the download root.
 fn download_base(root: &std::path::Path, s: &crate::config::Settings, mt: MediaType) -> std::path::PathBuf {
     let rel = match mt {
@@ -221,6 +245,10 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
     let movie_path = check_folder(root, &u.movie_path, "Movies folder")?;
     let show_path = check_folder(root, &u.show_path, "TV Shows folder")?;
     let artist_path = check_folder(root, &u.artist_path, "Artists folder")?;
+    // Create the folders now so a typo or a read-only mount is reported while the user is looking at it.
+    for p in [&movie_path, &show_path, &artist_path].into_iter().flatten().filter(|p| !p.is_empty()) {
+        make_dir(&root.join(p)).await.map_err(ApiError::bad)?;
+    }
     st.settings
         .update(|s| {
             if let Some(p) = &movie_path {
@@ -447,16 +475,19 @@ async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadReques
         return Err(ApiError::bad("invalid item id"));
     }
     let server = st.server()?;
-    let base = download_base(&st.cfg.download_dir, &st.settings.get(), r.media_type);
-    if let Err(e) = tokio::fs::create_dir_all(&base).await {
-        let msg = format!("Could not validate download directory {}: {e}", base.display());
-        st.logger.error(&msg);
-        return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg));
+    let root = &st.cfg.download_dir;
+    let base = download_base(root, &st.settings.get(), r.media_type);
+    let incomplete = incomplete_for(root, &base);
+    for dir in [&base, &incomplete] {
+        if let Err(msg) = make_dir(dir).await {
+            st.logger.error(&msg);
+            return Err(ApiError::new(StatusCode::INTERNAL_SERVER_ERROR, msg));
+        }
     }
     let plan_server = server.clone();
     let (mt, scope, id) = (r.media_type, r.scope, r.id);
     st.downloads
-        .start(scope, server, base, async move { plan_server.plan(mt, scope, &id).await })
+        .start(scope, server, base, incomplete, async move { plan_server.plan(mt, scope, &id).await })
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "started": true })))
 }

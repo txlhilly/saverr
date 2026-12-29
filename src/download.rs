@@ -67,6 +67,8 @@ pub struct Snapshot {
     pub bytes_done: u64,
     pub percent: u32,
     pub speed_bps: u64,
+    /// True while a finished file is being moved into its final folder.
+    pub moving: bool,
     pub eta_secs: Option<u64>,
     pub elapsed_secs: u64,
 }
@@ -87,6 +89,7 @@ struct Inner {
     started: Instant,
     elapsed_final: Option<Duration>,
     speed: f64,
+    moving: bool,
     sample: (Instant, u64),
 }
 
@@ -151,6 +154,7 @@ impl Job {
             bytes_done: done,
             percent: percent.min(100),
             speed_bps: i.speed as u64,
+            moving: i.moving,
             eta_secs,
             elapsed_secs: elapsed.as_secs(),
         }
@@ -167,7 +171,10 @@ impl Job {
 
 struct FileTask {
     part_key: String,
+    /// Final location (in the completed folder).
     dest: PathBuf,
+    /// In-progress file (`<incomplete>/<same relative path>.part`).
+    temp: PathBuf,
     size: Option<u64>,
 }
 
@@ -225,6 +232,7 @@ impl DownloadManager {
                 bytes_done: 0,
                 percent: 0,
                 speed_bps: 0,
+                moving: false,
                 eta_secs: None,
                 elapsed_secs: 0,
             },
@@ -264,6 +272,7 @@ impl DownloadManager {
         scope: Scope,
         server: PlexServer,
         download_dir: PathBuf,
+        incomplete_dir: PathBuf,
         plan: F,
     ) -> Result<()>
     where
@@ -292,6 +301,7 @@ impl DownloadManager {
                 started: now,
                 elapsed_final: None,
                 speed: 0.0,
+                moving: false,
                 sample: (now, 0),
             }),
             ctl: tx,
@@ -309,7 +319,7 @@ impl DownloadManager {
 
         let logger = self.logger.clone();
         tokio::spawn(async move {
-            run_job(job, scope, server, download_dir, plan, rx, logger).await;
+            run_job(job, scope, server, download_dir, incomplete_dir, plan, rx, logger).await;
         });
         Ok(())
     }
@@ -320,6 +330,7 @@ async fn run_job<F>(
     scope: Scope,
     server: PlexServer,
     download_dir: PathBuf,
+    incomplete_dir: PathBuf,
     plan: F,
     mut rx: watch::Receiver<Ctl>,
     logger: Arc<Logger>,
@@ -342,6 +353,7 @@ async fn run_job<F>(
 
     // 2. Build the task list. Multi-file jobs skip files that already exist (as the original did).
     let root_abs = plan.root.as_ref().map(|r| download_dir.join(r));
+    let root_tmp = plan.root.as_ref().map(|r| incomplete_dir.join(r));
     let mut tasks = Vec::new();
     let mut skipped = 0usize;
     for f in &plan.files {
@@ -350,7 +362,8 @@ async fn run_job<F>(
             skipped += 1;
             continue;
         }
-        tasks.push(FileTask { part_key: f.part_key.clone(), dest, size: f.size });
+        let temp = part_path(&incomplete_dir.join(&f.rel_path));
+        tasks.push(FileTask { part_key: f.part_key.clone(), dest, temp, size: f.size });
     }
     {
         let mut i = job.lock();
@@ -383,7 +396,7 @@ async fn run_job<F>(
             i.current_file = task.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             i.bytes_current = 0;
         }
-        current_part = Some(part_path(&task.dest));
+        current_part = Some(task.temp.clone());
         loop {
             if wait_while_paused(&job, &mut rx).await == Ctl::Cancel {
                 cancelled = true;
@@ -415,7 +428,7 @@ async fn run_job<F>(
             let _ = tokio::fs::remove_file(p).await;
         }
     }
-    if let Some(root) = &root_abs {
+    for root in [&root_abs, &root_tmp].into_iter().flatten() {
         remove_empty_dirs(root);
     }
 
@@ -461,12 +474,12 @@ async fn download_file(
     rx: &mut watch::Receiver<Ctl>,
 ) -> Result<FileOutcome> {
     check_part_key(&task.part_key)?;
-    if let Some(parent) = task.dest.parent() {
+    if let Some(parent) = task.temp.parent() {
         tokio::fs::create_dir_all(parent)
             .await
             .with_context(|| format!("cannot create folder {}", parent.display()))?;
     }
-    let part = part_path(&task.dest);
+    let part = task.temp.clone();
     let url = format!("{}?download=1", server.url(&task.part_key));
 
     let mut resume_from = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
@@ -484,7 +497,7 @@ async fn download_file(
         if r.status() == StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
             if task.size == Some(resume_from) {
                 // The partial file is already the whole file.
-                tokio::fs::rename(&part, &task.dest).await?;
+                move_into_place(job, &part, &task.dest).await?;
                 finish_file(job, resume_from);
                 return Ok(FileOutcome::Done);
             }
@@ -566,11 +579,43 @@ async fn download_file(
             bail!("Download ended early ({written} of {t} bytes)");
         }
     }
-    tokio::fs::rename(&part, &task.dest)
-        .await
-        .with_context(|| format!("cannot move finished file into place: {}", task.dest.display()))?;
+    move_into_place(job, &part, &task.dest).await?;
     finish_file(job, written);
     Ok(FileOutcome::Done)
+}
+
+/// Move a finished file from the incomplete folder to its final location.
+async fn move_into_place(job: &Arc<Job>, from: &Path, to: &Path) -> Result<()> {
+    let result = relocate(job, from, to).await;
+    job.lock().moving = false;
+    result.map(|_| ()).with_context(|| format!("cannot save {}", to.display()))
+}
+
+/// Same filesystem: an atomic rename. Different filesystems (for example when the movie folder is its
+/// own Docker volume): copy under a temporary name, then rename, so other apps never see a
+/// half-written file under the final name. Returns true if a copy was needed.
+async fn relocate(job: &Arc<Job>, from: &Path, to: &Path) -> Result<bool> {
+    if let Some(parent) = to.parent() {
+        tokio::fs::create_dir_all(parent)
+            .await
+            .with_context(|| format!("cannot create folder {} (check its permissions)", parent.display()))?;
+    }
+    if tokio::fs::rename(from, to).await.is_ok() {
+        return Ok(false);
+    }
+    job.lock().moving = true;
+    let tmp = part_path(to);
+    let result = async {
+        tokio::fs::copy(from, &tmp).await.context("copy to the final folder failed")?;
+        tokio::fs::rename(&tmp, to).await.context("cannot move finished file into place")?;
+        let _ = tokio::fs::remove_file(from).await;
+        Ok::<(), anyhow::Error>(())
+    }
+    .await;
+    if result.is_err() {
+        let _ = tokio::fs::remove_file(&tmp).await;
+    }
+    result.map(|_| true)
 }
 
 fn finish_file(job: &Arc<Job>, bytes: u64) {
@@ -602,6 +647,75 @@ fn remove_empty_dirs(root: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_job() -> Arc<Job> {
+        let now = Instant::now();
+        let (tx, _rx) = watch::channel(Ctl::Run);
+        Arc::new(Job {
+            inner: Mutex::new(Inner {
+                state: JobState::Transferring,
+                kind: "one",
+                unit: "",
+                title: String::new(),
+                message: String::new(),
+                current_file: String::new(),
+                files_total: 1,
+                files_done: 0,
+                skipped: 0,
+                bytes_total: 0,
+                bytes_finished: 0,
+                bytes_current: 0,
+                started: now,
+                elapsed_final: None,
+                speed: 0.0,
+                moving: false,
+                sample: (now, 0),
+            }),
+            ctl: tx,
+        })
+    }
+
+    #[tokio::test]
+    async fn relocate_same_filesystem_renames() {
+        let base = std::env::temp_dir().join(format!("saverr-mv-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(base.join("incomplete")).unwrap();
+        let from = base.join("incomplete/a.mkv.part");
+        std::fs::write(&from, b"data").unwrap();
+        let to = base.join("movies/sub/a.mkv"); // parent folders do not exist yet
+        let copied = relocate(&test_job(), &from, &to).await.unwrap();
+        assert!(!copied);
+        assert_eq!(std::fs::read(&to).unwrap(), b"data");
+        assert!(!from.exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// When the two folders are separate volumes a rename fails and we must copy instead.
+    /// Uses /dev/shm (a different filesystem from the temp dir on most Linux hosts); skipped otherwise.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn relocate_across_filesystems_copies() {
+        use std::os::unix::fs::MetadataExt;
+        let shm = Path::new("/dev/shm");
+        let tmp = std::env::temp_dir();
+        if !shm.is_dir() || std::fs::metadata(shm).unwrap().dev() == std::fs::metadata(&tmp).unwrap().dev() {
+            eprintln!("skipped: no second filesystem available");
+            return;
+        }
+        let id = uuid::Uuid::new_v4();
+        let from_dir = shm.join(format!("saverr-from-{id}"));
+        let to_dir = tmp.join(format!("saverr-to-{id}"));
+        std::fs::create_dir_all(&from_dir).unwrap();
+        let from = from_dir.join("b.mkv.part");
+        std::fs::write(&from, vec![7u8; 100_000]).unwrap();
+        let to = to_dir.join("b.mkv");
+        let copied = relocate(&test_job(), &from, &to).await.unwrap();
+        assert!(copied, "expected the copy fallback");
+        assert_eq!(std::fs::read(&to).unwrap().len(), 100_000);
+        assert!(!from.exists(), "source removed after copy");
+        assert!(!part_path(&to).exists(), "no temp file left behind");
+        let _ = std::fs::remove_dir_all(&from_dir);
+        let _ = std::fs::remove_dir_all(&to_dir);
+    }
 
     #[test]
     fn part_path_appends_suffix() {

@@ -137,6 +137,43 @@ def main():
     perms = oct(os.stat(os.path.join(CFG, "settings.json")).st_mode & 0o777)
     check(perms == "0o600", f"settings.json is owner-only ({perms})")
 
+    print("[default folders and incomplete staging]")
+    _, s, _ = call("GET", "/api/settings")
+    check(s["paths"] == {"movie": DL + "/movies", "show": DL + "/tv-shows", "artist": DL + "/albums"},
+          "defaults are movies, tv-shows and albums")
+    check(all(os.path.isdir(os.path.join(DL, d)) for d in ("movies", "tv-shows", "albums", "incomplete")),
+          "folders created automatically at startup")
+    check("incomplete" not in json.dumps(s), "incomplete folder is not exposed in settings")
+    check(call("POST", "/api/settings", {"movie_path": "incomplete"})[0] == 400, "'incomplete' is reserved")
+    code, s, _ = call("POST", "/api/settings", {"movie_path": DL + "/custom/new/dir"})
+    check(code == 200 and os.path.isdir(os.path.join(DL, "custom", "new", "dir")), "missing folder is created when saved")
+    call("POST", "/api/settings", {"movie_path": "movies"})
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    for _ in range(80):
+        _, j, _ = call("GET", "/api/download/status")
+        if j["state"] == "transferring" and j["bytes_done"] > 50_000:
+            break
+        time.sleep(0.1)
+    inc = os.path.join(DL, "incomplete", "movies", "slow-movie.mkv.part")
+    check(os.path.exists(inc), "in-progress file is staged under incomplete/movies")
+    check(not os.path.exists(os.path.join(DL, "movies", "slow-movie.mkv")), "nothing appears in the Movies folder until finished")
+    j = wait_job()
+    check(j["state"] == "completed" and "movies/slow-movie.mkv" in tree(), "finished movie moved into the Movies folder")
+    check(read("movies", "slow-movie.mkv") == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000), "moved file byte-exact")
+    check(not os.path.exists(inc), "staged file removed after the move")
+    call("POST", "/api/download", {"media_type": "show", "scope": "season", "id": "21"})
+    j = wait_job()
+    check(j["state"] == "completed" and "tv-shows/Breaking Bad/Season 1/S01E01 HD.mkv" in tree(), "TV season lands in tv-shows/Show/Season")
+    check(not os.path.exists(os.path.join(DL, "incomplete", "tv-shows", "Breaking Bad")), "empty staging folders cleaned up")
+    call("POST", "/api/download", {"media_type": "artist", "scope": "season", "id": "31"})
+    j = wait_job()
+    check(j["state"] == "completed" and "albums/Daft Punk/Discovery/01 One More Time.mp3" in tree(), "music lands in albums/Artist/Album")
+    # From here on the older tests expect files directly in the download root.
+    call("POST", "/api/settings", {"movie_path": "", "show_path": "", "artist_path": ""})
+    for d in ("movies", "tv-shows", "albums"):
+        shutil.rmtree(os.path.join(DL, d))
+    shutil.rmtree(os.path.join(DL, "custom"))
+
     print("[search]")
     _, r, _ = call("GET", "/api/search?type=movie&q=the%20matrix")
     check([i["title"] for i in r["items"]] == ["The Matrix"], "'the matrix' finds The Matrix (article stripped)")

@@ -33,14 +33,23 @@ Without Docker: `cargo run --release` with `SAVERR_CONFIG_DIR=./config SAVERR_DO
 | `SAVERR_PLEX_TV_URL` | `https://plex.tv` | Override for testing |
 | `RUST_LOG` | `info` | Log level (`docker logs saverr`) |
 
-### Separate folders per media type
+### Download folders
 
-By default everything is saved to `/downloads`. To send movies, TV and music to different host folders:
+Modelled on SABnzbd: unfinished files are kept apart from finished ones, so other apps (Radarr, Sonarr, a media server) only ever see complete files.
 
-1. In `docker-compose.yml`, uncomment the extra volume lines (or add your own) and mount each one **inside** `/downloads`, for example `./media/movies:/downloads/movies` and `./media/tv-shows:/downloads/tv-shows`.
-2. In Saverr, open Settings, expand **Folders per media type**, and enter the container path for each type (`/downloads/movies` or just `movies`), then **Save folders**.
+| Folder | Default | Notes |
+|---|---|---|
+| Default download folder | `/downloads` | Set by the compose volume or `SAVERR_DOWNLOAD_DIR`. Shown read-only in Settings. |
+| Movies | `/downloads/movies` | Editable in Settings |
+| TV Shows | `/downloads/tv-shows` | Editable in Settings |
+| Albums | `/downloads/albums` | Editable in Settings (used for the Artists media type) |
+| Incomplete | `/downloads/incomplete` | Automatic and not configurable. Files stay here as `.part` files until finished, then move to their final folder. |
 
-A type with no folder entered saves to `/downloads`. Folders must be inside the default folder; paths that leave it (`..`, `/etc`) are rejected. Bulk downloads keep their layout beneath the mapped folder (for example `/downloads/tv-shows/Show/Season 1/`).
+- Missing folders are created automatically, as the same non-root user the container runs as, so they have that user's ownership (mode 755). If a parent folder is not writable by that user you get a clear error instead.
+- Folders must be inside the default download folder; `..` and outside paths are rejected, and `incomplete` is reserved. Leave a field blank to save straight into the default folder.
+- TV and music downloads keep their layout under the folder, for example `/downloads/tv-shows/Show/Season 1/`.
+- To send a media type to its own host folder, mount it at the matching path in `docker-compose.yml` (commented examples are included), for example `./media/movies:/downloads/movies`. If a folder is a separate volume from `/downloads`, a finished file is copied across instead of renamed, which takes longer for very large files. The copy is staged under a temporary name, so nothing half-written ever appears under the final name.
+- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them.
 
 **Security.** Anyone who can open the UI can browse your Plex library and write files to your download folder. If the port is reachable by anyone you do not trust, set `SAVERR_USER`/`SAVERR_PASSWORD` and put it behind HTTPS (a reverse proxy), because Basic auth is sent in clear text over plain HTTP. Tokens are never sent to the browser; thumbnails are proxied through the server. The container runs as a non-root user with a read-only root filesystem.
 
@@ -59,7 +68,7 @@ A type with no folder entered saves to `/downloads`. Folders must be inside the 
 | `plex.tv/pms/servers` and an `ipinfo.io` lookup to guess local vs remote | `plex.tv/api/v2/resources`; you pick the connection (local / remote / relay). No third-party lookup |
 | "SSL Required" checkbox (HTTPS + ignore cert errors) | Same checkbox, same meaning, applied immediately (no restart) |
 | "Debug logging" to `saverrLog.txt` | Same, in the config folder; errors always go to the container log |
-| Folder picker for download path | Download folder is the container volume (or `SAVERR_DOWNLOAD_DIR`) |
+| Folder picker for download path | Default folder is the container volume (or `SAVERR_DOWNLOAD_DIR`), with editable Movies / TV Shows / Albums subfolders and an automatic `incomplete` staging folder (see [Download folders](#download-folders)) |
 | `saverrSettings.xml` (Clixml) | `settings.json` |
 | 200-file BITS job limit | Removed (it was a BITS limitation) |
 | Blocks closing the app mid-download | Not needed. A page refresh re-attaches to the running download. Stopping the container keeps `.part` files, and the next download of the same item resumes from them |

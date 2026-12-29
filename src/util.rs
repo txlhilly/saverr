@@ -84,6 +84,10 @@ pub fn normalize_subdir(root: &std::path::Path, input: &str) -> Result<String, S
             _ => return Err("Folder cannot contain '..' or leave the download folder".into()),
         }
     }
+    // `incomplete` is reserved for in-progress downloads.
+    if parts.first().is_some_and(|p| p.eq_ignore_ascii_case(crate::config::INCOMPLETE_DIR)) {
+        return Err(format!("'{}' is reserved for unfinished downloads", crate::config::INCOMPLETE_DIR));
+    }
     Ok(parts.join("/"))
 }
 
@@ -166,6 +170,9 @@ mod tests {
         assert!(normalize_subdir(root, "/downloads/../etc").is_err());
         assert!(normalize_subdir(root, "/downloadsX").is_err());
         assert!(normalize_subdir(root, "bad\u{0}name").is_err());
+        assert!(normalize_subdir(root, "incomplete").is_err());
+        assert!(normalize_subdir(root, "/downloads/Incomplete/movies").is_err());
+        assert_eq!(normalize_subdir(root, "movies/incomplete").unwrap(), "movies/incomplete");
     }
 
     #[test]

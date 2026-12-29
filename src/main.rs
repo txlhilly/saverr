@@ -65,8 +65,9 @@ async fn main() -> Result<()> {
         cfg: Arc::new(cfg.clone()),
     };
 
-    if let Err(e) = std::fs::create_dir_all(&cfg.download_dir) {
-        tracing::warn!("cannot create download dir {}: {e}", cfg.download_dir.display());
+    // Create the download folders up front (as this non-root user) so other apps can see them.
+    if let Err(e) = api::ensure_download_dirs(&cfg.download_dir, &settings.get()).await {
+        tracing::warn!("{e}");
     }
 
     let app = api::router(state);

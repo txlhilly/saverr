@@ -54,7 +54,7 @@ impl AppConfig {
 }
 
 /// User settings. Replaces the original `saverrSettings.xml` (Clixml).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
     /// Friendly server name.
@@ -71,11 +71,35 @@ pub struct Settings {
     pub logging: bool,
     /// Stable client identifier sent to plex.tv.
     pub client_id: String,
-    /// Optional per-media-type download folders, stored relative to the download root
-    /// (empty = use the root itself). Always validated with `util::normalize_subdir`.
+    /// Final (completed) folder per media type, stored relative to the download root
+    /// (empty = the root itself). Always validated with `util::normalize_subdir`.
+    /// Defaults: movies, tv-shows, albums. Unfinished files live in `<root>/incomplete`.
     pub movie_path: String,
     pub show_path: String,
     pub artist_path: String,
+}
+
+pub const DEFAULT_MOVIE_DIR: &str = "movies";
+pub const DEFAULT_SHOW_DIR: &str = "tv-shows";
+pub const DEFAULT_ARTIST_DIR: &str = "albums";
+/// Reserved subfolder of the download root for in-progress downloads.
+pub const INCOMPLETE_DIR: &str = "incomplete";
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            server: String::new(),
+            user_token: String::new(),
+            server_token: String::new(),
+            ssl: false,
+            logging: false,
+            client_id: String::new(),
+            movie_path: DEFAULT_MOVIE_DIR.into(),
+            show_path: DEFAULT_SHOW_DIR.into(),
+            artist_path: DEFAULT_ARTIST_DIR.into(),
+        }
+    }
 }
 
 impl Settings {

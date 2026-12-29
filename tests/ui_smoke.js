@@ -94,6 +94,21 @@ async function until(fn, ms = 15000) {
   check(await until(() => /Download Cancelled!/.test($('dl-title').textContent)), 'cancel shows "Download Cancelled!"');
   check($('btn-cancel').hidden && $('btn-pause').hidden, 'buttons hidden after cancel');
 
+  console.log('[settings dialog]');
+  w.HTMLDialogElement.prototype.showModal = function () { this.setAttribute('open', ''); };
+  click('btn-settings');
+  check(await until(() => $('path-movie').value !== ''), 'settings loaded');
+  check($('path-movie').value.endsWith('/movies') && $('path-show').value.endsWith('/tv-shows') && $('path-artist').value.endsWith('/albums'),
+    'folder fields pre-filled: ' + [$('path-movie').value, $('path-show').value, $('path-artist').value].join(', '));
+  check(['path-movie', 'path-show', 'path-artist'].every((id) => !$(id).closest('details')), 'folder fields are not hidden in a collapsed section');
+  check(!/incomplete/i.test($('settings').textContent), 'incomplete folder is not mentioned in the UI');
+  $('path-show').value = '../escape';
+  click('btn-folders');
+  check(await until(() => /must be inside|cannot contain/i.test($('folders-status').textContent)), 'bad folder rejected: ' + $('folders-status').textContent);
+  $('path-show').value = 'tv-shows';
+  click('btn-folders');
+  check(await until(() => /Folders Saved/.test($('folders-status').textContent)), 'folders saved');
+
   console.log('[xss]');
   check(!/<script(?![^>]*\ssrc=)/i.test(html) && !/\son[a-z]+\s*=/i.test(html) && !/\sstyle\s*=/i.test(html),
     'no inline scripts, handlers or style attributes in index.html (CSP-safe)');

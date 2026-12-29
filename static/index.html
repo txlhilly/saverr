@@ -118,21 +118,19 @@
     <h3>3. Options</h3>
     <label class="field-label" for="dl-dir">Default download folder</label>
     <input id="dl-dir" type="text" readonly>
-    <p class="note">Set by the container volume (<code>/downloads</code>) or <code>SAVERR_DOWNLOAD_DIR</code>.</p>
-    <details id="folders">
-      <summary>Folders per media type (optional)</summary>
-      <p class="note">Leave blank to save into the default folder. Folders must be inside it, for example <code>/downloads/movies</code> or just <code>movies</code>.</p>
-      <label class="field-label" for="path-movie">Movies</label>
-      <input id="path-movie" type="text" autocomplete="off" spellcheck="false">
-      <label class="field-label" for="path-show">TV Shows</label>
-      <input id="path-show" type="text" autocomplete="off" spellcheck="false">
-      <label class="field-label" for="path-artist">Artists (music)</label>
-      <input id="path-artist" type="text" autocomplete="off" spellcheck="false">
-      <div class="row">
-        <button id="btn-folders" type="button" class="primary">Save folders</button>
-        <span id="folders-status" class="status"></span>
-      </div>
-    </details>
+    <p class="note">Set by the container volume (<code>/downloads</code>) or <code>SAVERR_DOWNLOAD_DIR</code>. Finished downloads are saved in the folders below.</p>
+
+    <label class="field-label" for="path-movie">Movies folder</label>
+    <input id="path-movie" type="text" autocomplete="off" spellcheck="false">
+    <label class="field-label" for="path-show">TV Shows folder</label>
+    <input id="path-show" type="text" autocomplete="off" spellcheck="false">
+    <label class="field-label" for="path-artist">Albums folder</label>
+    <input id="path-artist" type="text" autocomplete="off" spellcheck="false">
+    <p class="note">Folders are created automatically and must be inside the default folder. Leave one blank to save directly in the default folder.</p>
+    <div class="row">
+      <button id="btn-folders" type="button" class="primary">Save folders</button>
+      <span id="folders-status" class="status"></span>
+    </div>
     <label class="check"><input id="opt-ssl" type="checkbox"> SSL required (HTTPS to the server; certificate errors ignored)</label>
     <label class="check"><input id="opt-log" type="checkbox"> Debug logging (writes saverrLog.txt in the config folder)</label>
 

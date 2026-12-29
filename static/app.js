@@ -318,6 +318,7 @@ function renderJob(j) {
       title.textContent = multi
         ? `Completed: ${j.files_done} of ${j.files_total} ${j.unit}${skipped}`
         : `Downloading: ${j.current_file}`;
+      if (j.moving) title.textContent = `Moving to final folder: ${j.current_file}`;
       if (j.state === 'paused') {
         prog.textContent = 'Download Paused!';
         prog.className = 'dl-progress paused';
@@ -394,9 +395,8 @@ async function loadSettings() {
   for (const t of ['movie', 'show', 'artist']) {
     const el = $('path-' + t);
     el.value = s.paths[t];
-    el.placeholder = `Default: ${s.download_dir}`;
+    el.placeholder = s.download_dir;
   }
-  $('folders').open = Object.values(s.paths).some(Boolean);
   $('opt-ssl').checked = s.ssl;
   $('opt-log').checked = s.logging;
   $('settings-version').textContent = `Ver. ${s.version}`;
