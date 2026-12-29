@@ -459,6 +459,28 @@ def main():
     check(read("movies", "2001 (2).mkv") == expected("/library/parts/103/1/2001.mkv", 50_000), "the new copy is byte-exact")
     os.remove(os.path.join(DL, "movies", "2001.mkv"))
 
+    print("[folder not writable by Saverr]")
+    if os.geteuid() == 0:
+        print("  skip (running as root: permissions cannot be enforced)")
+    else:
+        locked = os.path.join(DL, "locked")
+        os.makedirs(locked)
+        os.chmod(locked, 0o555)  # exists, but Saverr may not write into it (like a root-owned folder)
+        code, body, _ = call("POST", "/api/settings", {"artist_path": locked})
+        check(code == 400 and "cannot write" in body["error"] and "chown" in body["error"],
+              f"saving a folder Saverr cannot write to is refused with the fix ({body})")
+        check(call("GET", "/api/settings")[1]["paths"]["artist"] != locked, "the unusable folder was not saved")
+        # Simulate the folder turning root-owned later: the download must fail up front, not after transferring.
+        call("POST", "/api/settings", {"artist_path": "albums"})
+        os.chmod(os.path.join(DL, "albums"), 0o555)
+        code, body, _ = call("POST", "/api/download", {"media_type": "artist", "scope": "item", "id": "311"})
+        check(code == 500 and "cannot write" in body["error"], f"download refused before transferring ({code} {body})")
+        check(call("POST", "/api/settings", {"logging": True})[0] == 200, "unrelated settings still save")
+        check(not [f for f in tree() if f.startswith("incomplete/albums") and f.endswith(".part")], "nothing was downloaded")
+        os.chmod(os.path.join(DL, "albums"), 0o755)
+        os.chmod(locked, 0o755)
+        shutil.rmtree(locked)
+
     print("[logging toggle]")
     call("POST", "/api/settings", {"logging": True})
     call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "14"})

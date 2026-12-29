@@ -176,6 +176,11 @@ fn current_ids() -> Option<(String, String)> {
     Some((field("Uid:")?, field("Gid:")?))
 }
 
+/// "uid:gid" of this process, if it can be determined.
+pub fn run_as() -> Option<String> {
+    current_ids().map(|(u, g)| format!("{u}:{g}"))
+}
+
 fn permission_hint(dir: &Path) -> String {
     match current_ids() {
         Some((uid, gid)) => format!(

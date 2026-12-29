@@ -181,11 +181,30 @@ fn incomplete_for(root: &std::path::Path, base: &std::path::Path) -> std::path::
     root.join(crate::config::INCOMPLETE_DIR).join(rel)
 }
 
-/// Create a folder if needed. Runs as the container's non-root user, so anything created is owned
-/// by that user (and fails with a clear message if the parent is not writable by it).
+/// Create a folder if needed and make sure Saverr can really write into it. Runs as the container's
+/// non-root user, so anything created is owned by that user. A folder that already exists but belongs to
+/// someone else (for example root, because Docker created it for a bind mount) is reported here, before a
+/// download is started, instead of failing when the finished file is moved into place.
 async fn make_dir(path: &std::path::Path) -> Result<(), String> {
+    let who = crate::config::run_as().map(|u| format!(" (Saverr runs as user {u})")).unwrap_or_default();
     tokio::fs::create_dir_all(path).await.map_err(|e| {
-        format!("Could not create {}: {e}. Check that the folder is writable by the user the container runs as.", path.display())
+        format!(
+            "Could not create {}: {e}{who}. Make the parent folder writable by that user, e.g. on the host: sudo chown -R {} <your downloads folder>.",
+            path.display(),
+            crate::config::run_as().unwrap_or_else(|| "UID:GID".into())
+        )
+    })?;
+    let probe = path.join(format!(".saverr-write-test-{}", std::process::id()));
+    let wrote = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe).await;
+    let _ = tokio::fs::remove_file(&probe).await;
+    wrote.map(|_| ()).map_err(|e| {
+        format!(
+            "Saverr cannot write to {}: {e}{who}. The folder is probably owned by root or another user; \
+             on the host run: sudo chown -R {} <your downloads folder>/{} (or set PUID and PGID in .env to its owner).",
+            path.display(),
+            crate::config::run_as().unwrap_or_else(|| "UID:GID".into()),
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
+        )
     })
 }
 
@@ -292,7 +311,16 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
     if let Some(p) = &artist_path {
         preview.artist_path = p.clone();
     }
-    ensure_download_dirs(root, &preview).await.map_err(ApiError::bad)?;
+    // Only the folders being changed are checked, so one unusable folder never blocks unrelated settings.
+    for (mt, changed) in [
+        (MediaType::Movie, movie_path.is_some()),
+        (MediaType::Show, show_path.is_some()),
+        (MediaType::Artist, artist_path.is_some()),
+    ] {
+        if changed {
+            make_dir(&download_base(root, &preview, mt)).await.map_err(ApiError::bad)?;
+        }
+    }
     st.settings
         .update(|s| {
             if let Some(p) = &movie_path {

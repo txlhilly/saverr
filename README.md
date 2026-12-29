@@ -79,6 +79,7 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 ## Troubleshooting
 
 - **"cannot create /config" or "cannot write" at startup:** the folder mounted there is not writable by the user the container runs as. The message names that user; either `chown` the folder to it or set `PUID`/`PGID` in `.env`.
+- **"Saverr cannot write to /downloads/…":** that folder exists but is owned by another user, usually `root` (Docker creates a missing host folder as root when it is listed as a volume, and a container run earlier as root does the same). Saverr checks this at startup, when you save folders, and before each download. Fix it on the host with the command in the message, for example `sudo chown -R 1000:1000 ./downloads/albums`, using the user shown in the message.
 - **`settings.json` is damaged:** Saverr moves it to `settings.json.bak`, starts with empty settings and logs a warning. Set up Plex again in Settings (or copy values back from the `.bak` file).
 - **"Blocked: unexpected Host header":** you opened Saverr through a custom domain without a login set. Use the IP address or local name, or set `SAVERR_USER` and `SAVERR_PASSWORD`.
 - **Not enough free space / "partial file was kept":** free space, then start the same download again; it resumes.
@@ -113,7 +114,7 @@ Not carried over: the original's artist code path contained unused leftovers (`$
 ```bash
 cargo test                                            # unit tests
 cargo build --release --features dev-overrides        # testing build, see below
-python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode (137 checks)
+python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode (142 checks)
 python3 tests/security_test.py target/release/saverr  # no-login protections, shutdown/resume (35 checks)
 ```
 
