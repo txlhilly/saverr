@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Open-mode (no login) security checks plus the shutdown/resume lifecycle.
+
+Starts its own mock Plex and a saverr binary WITHOUT SAVERR_USER, then checks the protections that
+replace the login: Host allow-list (DNS rebinding), CSRF header + Origin, corrupt settings recovery,
+and that a SIGTERM during a download leaves a resumable partial file.
+
+    cargo build --release --features dev-overrides
+    python3 tests/security_test.py target/release/saverr
+"""
+import hashlib
+import http.client
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import urllib.request
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+BIN = sys.argv[1] if len(sys.argv) > 1 else "saverr"
+MOCK_PORT, APP_PORT = 32490, 18083
+tmp = tempfile.mkdtemp(prefix="saverr-sec-")
+CFG, DL = os.path.join(tmp, "config"), os.path.join(tmp, "downloads")
+procs, failures, checks = [], [], 0
+
+
+def check(cond, label):
+    global checks
+    checks += 1
+    print(("  ok   " if cond else "  FAIL ") + label, flush=True)
+    if not cond:
+        failures.append(label)
+
+
+def req(method, path, body=None, host=None, headers=None):
+    """Raw HTTP so the Host header can be forged."""
+    c = http.client.HTTPConnection("127.0.0.1", APP_PORT, timeout=20)
+    h = dict(headers or {})
+    if host is not None:
+        h["Host"] = host
+    data = None
+    if body is not None:
+        data = json.dumps(body)
+        h["Content-Type"] = "application/json"
+    c.request(method, path, body=data, headers=h)
+    r = c.getresponse()
+    raw = r.read()
+    c.close()
+    try:
+        return r.status, json.loads(raw), r.headers
+    except Exception:
+        return r.status, raw, r.headers
+
+
+CSRF = {"X-Saverr-Request": "1"}
+
+
+def post(path, body=None, **kw):
+    return req("POST", path, body if body is not None else {}, headers=dict(CSRF, **kw.pop("headers", {})), **kw)
+
+
+def expected(key, size):
+    seed = hashlib.sha256(key.encode()).digest()
+    return (seed * (size // len(seed) + 1))[:size]
+
+
+def start_app():
+    env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
+               SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}", RUST_LOG="warn")
+    env.pop("SAVERR_USER", None)
+    env.pop("SAVERR_PASSWORD", None)
+    p = subprocess.Popen([BIN], env=env)
+    procs.append(p)
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{APP_PORT}/healthz", timeout=1)
+            return p
+        except Exception:
+            time.sleep(0.1)
+    raise RuntimeError("saverr did not start")
+
+
+def wait_job(states=("completed", "failed", "cancelled"), timeout=30):
+    end = time.time() + timeout
+    while time.time() < end:
+        _, j, _ = req("GET", "/api/download/status")
+        if j["state"] in states:
+            return j
+        time.sleep(0.2)
+    raise TimeoutError(str(j))
+
+
+def main():
+    # A damaged settings file from an earlier run must not stop the app from starting.
+    os.makedirs(CFG, exist_ok=True)
+    with open(os.path.join(CFG, "settings.json"), "w") as f:
+        f.write("{ this is not json")
+    procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "mock_plex.py"), str(MOCK_PORT)],
+                                  stdout=subprocess.DEVNULL))
+    for _ in range(100):
+        try:
+            urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__stats", timeout=1)
+            break
+        except Exception:
+            time.sleep(0.1)
+    app = start_app()
+
+    print("[startup recovery]")
+    check(os.path.exists(os.path.join(CFG, "settings.json.bak")), "corrupt settings.json moved to settings.json.bak")
+    check(req("GET", "/api/status")[0] == 200, "app started with defaults")
+
+    print("[Host header allow-list (no login)]")
+    for host in (f"127.0.0.1:{APP_PORT}", f"localhost:{APP_PORT}", "optiplex:9393", "nas.local", "192.168.1.20:9393", "[::1]:9393"):
+        check(req("GET", "/api/status", host=host)[0] == 200, f"Host {host} accepted")
+    for host in ("evil.example.com", f"evil.example.com:{APP_PORT}", "192.168.1.20.evil.com", "a.b.c.d.example"):
+        code, body, _ = req("GET", "/api/status", host=host)
+        check(code == 403, f"Host {host} refused (DNS rebinding) -> {code}")
+    check(req("GET", "/", host="evil.example.com")[0] == 403, "the UI page itself is refused for a foreign Host")
+    check(b"SAVERR_USER" in req("GET", "/api/status", host="evil.example.com")[1], "the refusal explains how to use a custom domain")
+
+    print("[CSRF (no login)]")
+    check(req("POST", "/api/settings", {"logging": False})[0] == 403, "POST without the custom header refused")
+    check(post("/api/settings", {"logging": False}, headers={"Origin": "http://evil.example.com"})[0] == 403, "foreign Origin refused")
+    check(post("/api/settings", {"logging": False}, headers={"Origin": "null"})[0] == 403, "Origin: null refused")
+    check(post("/api/settings", {"logging": False}, headers={"Origin": f"http://127.0.0.1:{APP_PORT}"})[0] == 200, "same-origin POST accepted")
+    check(post("/api/settings", {"logging": False})[0] == 200, "POST with header and no Origin accepted (curl, scripts)")
+    c = http.client.HTTPConnection("127.0.0.1", APP_PORT, timeout=5)
+    c.request("OPTIONS", "/api/settings", headers={"Origin": "http://evil.example.com", "Access-Control-Request-Method": "POST",
+                                                   "Access-Control-Request-Headers": "x-saverr-request"})
+    r = c.getresponse()
+    check(r.getheader("Access-Control-Allow-Origin") is None, "no CORS headers: a pre-flight from another site cannot succeed")
+    r.read()
+    _, s, _ = req("GET", "/api/settings")
+    check(s["login_enabled"] is False, "UI is told no login is set (it shows the warning banner)")
+
+    print("[token never sent to another server]")
+    code, body, _ = post("/api/settings", {"server": "10.99.99.99:32400"})
+    check(code == 400 and "token" in body["error"], f"new server without its own token refused ({body})")
+    check(post("/api/settings", {"server": "10.99.99.99:32400", "server_token": ""})[0] == 400, "empty token counts as missing")
+    code, s, _ = post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}", "server_token": "srvtoken"})
+    check(code == 200 and s["configured"], "configuring with a token works")
+    check(post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}", "ssl": False})[0] == 200, "editing options for the same server needs no token again")
+    check(post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}".upper()})[0] == 200, "same host in different case counts as the same server")
+    check(b"srvtoken" not in json.dumps(req("GET", "/api/settings")[1]).encode(), "token never returned to the browser")
+
+    print("[shutdown mid-download keeps a resumable partial]")
+    post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    for _ in range(80):
+        _, j, _ = req("GET", "/api/download/status")
+        if j["state"] == "transferring" and j["bytes_done"] > 60_000:
+            break
+        time.sleep(0.1)
+    t0 = time.time()
+    app.send_signal(signal.SIGTERM)
+    try:
+        app.wait(15)
+        exited = True
+    except Exception:
+        exited = False
+    check(exited and time.time() - t0 < 10, f"SIGTERM stops the app promptly ({time.time() - t0:.1f}s)")
+    part = os.path.join(DL, "incomplete", "movies", "slow-movie.mkv.part")
+    check(os.path.exists(part) and os.path.exists(part + ".meta"), "partial file and sidecar left in incomplete/")
+    size_at_stop = os.path.getsize(part)
+    check(0 < size_at_stop < 2_000_000, f"partial holds {size_at_stop} bytes")
+    with open(part, "rb") as f:
+        check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000)[:size_at_stop], "partial content is a correct prefix of the file")
+    app = start_app()
+    post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    j = wait_job()
+    check(j["state"] == "completed", f"download after restart completes ({j['state']} {j['message']})")
+    with open(os.path.join(DL, "movies", "slow-movie.mkv"), "rb") as f:
+        check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000), "resumed file byte-exact")
+    ranges = json.loads(urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__stats").read())["ranges"]
+    check(size_at_stop in ranges, f"it resumed at byte {size_at_stop}")
+    left = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(DL, "incomplete")) for f in fs]
+    check(not left, f"no files left in incomplete/ afterwards {left}")
+
+    print(f"\n{checks - len(failures)}/{checks} checks passed")
+
+
+try:
+    main()
+except Exception as e:
+    import traceback
+    traceback.print_exc()
+    failures.append(f"exception: {e}")
+finally:
+    for p in procs:
+        if p.poll() is None:
+            p.terminate()
+    for p in procs:
+        try:
+            p.wait(5)
+        except Exception:
+            p.kill()
+    shutil.rmtree(tmp, ignore_errors=True)
+sys.exit(1 if failures else 0)

@@ -58,8 +58,10 @@ impl IntoResponse for ApiError {
 
 /// Failures talking to Plex are reported as 502 so the UI can show "check settings / server".
 fn upstream(st: &AppState, e: anyhow::Error) -> ApiError {
+    // The full chain (with OS-level detail such as "connection refused") goes to the log only; the UI
+    // gets the short message, so the app cannot be used as a port scanner through its error text.
     st.logger.error(&format!("{e:#}"));
-    ApiError::new(StatusCode::BAD_GATEWAY, format!("{e:#}"))
+    ApiError::new(StatusCode::BAD_GATEWAY, format!("{e}"))
 }
 
 type ApiResult<T> = Result<Json<T>, ApiError>;
@@ -77,7 +79,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/token", post(save_token))
         .route("/servers", get(list_servers))
         .route("/servers/select", post(select_server))
-        .route("/servers/test", get(test_server))
+        .route("/servers/test", post(test_server))
         .route("/search", get(search))
         .route("/children", get(children))
         .route("/thumb", get(thumb))
@@ -92,6 +94,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api", api)
         .fallback(static_file)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::basic_auth))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::request_guard))
         .layer(axum::middleware::from_fn(crate::auth::security_headers))
         .with_state(state)
 }
@@ -117,7 +120,9 @@ fn settings_json(st: &AppState) -> Value {
         "name": s.name,
         "server": s.server,
         "ssl": s.ssl,
+        "allow_insecure": s.accept_invalid_certs(),
         "logging": s.logging,
+        "login_enabled": st.cfg.ui_user.is_some(),
         "has_user_token": !s.user_token.is_empty(),
         "has_server_token": !s.server_token.is_empty(),
         "configured": s.is_configured(),
@@ -205,6 +210,8 @@ struct SettingsUpdate {
     server: Option<String>,
     server_token: Option<String>,
     ssl: Option<bool>,
+    /// Accept self-signed / mismatched certificates (only meaningful with `ssl`).
+    allow_insecure: Option<bool>,
     logging: Option<bool>,
     /// Per-media-type download folders (inside the download root). Blank restores the default.
     movie_path: Option<String>,
@@ -261,6 +268,15 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
         Some(s) => Some(normalize_server(s)?),
         None => None,
     };
+    // Pointing Saverr at a different server must come with that server's own token. Otherwise the token
+    // saved for the old server would be sent to whatever address was typed in (token theft / LAN probing).
+    if let Some((host, _)) = &server {
+        let current = st.settings.get();
+        let new_token = u.server_token.as_deref().map(str::trim).unwrap_or("");
+        if !host.eq_ignore_ascii_case(&current.server) && new_token.is_empty() {
+            return Err(ApiError::bad("Enter the access token for the new server (or pick it from the server list)."));
+        }
+    }
     let root = &st.cfg.download_dir;
     let movie_path = check_folder(root, &u.movie_path, "Movies folder")?;
     let show_path = check_folder(root, &u.show_path, "TV Shows folder")?;
@@ -310,12 +326,11 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
             if let Some(v) = u.ssl {
                 s.ssl = v;
             }
+            if let Some(v) = u.allow_insecure {
+                s.allow_insecure = Some(v);
+            }
             if let Some(v) = u.logging {
                 s.logging = v;
-            }
-            // A manually entered server usually shares the account token.
-            if s.server_token.is_empty() && !s.user_token.is_empty() && u.server.is_some() {
-                s.server_token = s.user_token.clone();
             }
         })
         .map_err(|e| upstream_internal(&st, e))?;
@@ -406,18 +421,27 @@ async fn select_server(State(st): State<AppState>, Json(b): Json<SelectServer>) 
     let servers = st.tv.servers(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
     let server = servers.iter().find(|s| s.id == b.id).ok_or_else(|| ApiError::bad("Server not found"))?;
     let conn = server.connections.get(b.connection).ok_or_else(|| ApiError::bad("Connection not found"))?;
-    let host = if conn.address.contains(':') && !conn.address.starts_with('[') {
+    let ssl = conn.protocol == "https";
+    // HTTPS uses plex.tv's `*.plex.direct` name, which has a valid certificate, so verification stays on.
+    // Plain HTTP connects to the address directly (no DNS lookup needed).
+    let host = if ssl && !conn.host.is_empty() {
+        conn.host.clone()
+    } else if conn.address.contains(':') && !conn.address.starts_with('[') {
         format!("[{}]:{}", conn.address, conn.port) // IPv6 literal
     } else {
         format!("{}:{}", conn.address, conn.port)
     };
-    let (name, access, ssl) = (server.name.clone(), server.access_token.clone(), conn.protocol == "https");
+    if server.access_token.is_empty() {
+        return Err(ApiError::bad("plex.tv did not return an access token for this server."));
+    }
+    let (name, access) = (server.name.clone(), server.access_token.clone());
     st.settings
         .update(|s| {
             s.name = name;
             s.server = host;
-            s.server_token = if access.is_empty() { s.user_token.clone() } else { access };
+            s.server_token = access;
             s.ssl = ssl;
+            s.allow_insecure = Some(false);
         })
         .map_err(|e| upstream_internal(&st, e))?;
     Ok(Json(settings_json(&st)))
@@ -547,7 +571,7 @@ async fn download_cancel(State(st): State<AppState>) -> ApiResult<Value> {
 #[folder = "static/"]
 struct Assets;
 
-async fn static_file(uri: Uri) -> Response {
+async fn static_file(uri: Uri, headers: axum::http::HeaderMap) -> Response {
     let path = match uri.path().trim_start_matches('/') {
         "" => "index.html",
         p => p,
@@ -555,10 +579,23 @@ async fn static_file(uri: Uri) -> Response {
     match Assets::get(path) {
         Some(file) => {
             let mime = mime_guess::from_path(path).first_or_octet_stream();
-            let cache = if path.ends_with(".html") { "no-cache" } else { "public, max-age=3600" };
+            // Revalidate on every load: a 304 is cheap, and a new release is never hidden by a stale cache.
+            let etag = format!("\"{}\"", file.metadata.sha256_hash().iter().take(8).map(|b| format!("{b:02x}")).collect::<String>());
+            if headers.get(header::IF_NONE_MATCH).and_then(|v| v.to_str().ok()) == Some(etag.as_str()) {
+                return (StatusCode::NOT_MODIFIED, [(header::ETAG, etag), (header::CACHE_CONTROL, "no-cache".to_string())])
+                    .into_response();
+            }
+            let body = match file.data {
+                std::borrow::Cow::Borrowed(b) => axum::body::Body::from(axum::body::Bytes::from_static(b)),
+                std::borrow::Cow::Owned(v) => axum::body::Body::from(v),
+            };
             (
-                [(header::CONTENT_TYPE, mime.as_ref().to_string()), (header::CACHE_CONTROL, cache.to_string())],
-                file.data.into_owned(),
+                [
+                    (header::CONTENT_TYPE, mime.as_ref().to_string()),
+                    (header::CACHE_CONTROL, "no-cache".to_string()),
+                    (header::ETAG, etag),
+                ],
+                body,
             )
                 .into_response()
         }

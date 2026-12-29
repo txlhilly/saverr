@@ -17,6 +17,8 @@
     </button>
   </header>
 
+  <p id="open-warning" class="open-warning" hidden>No login is set, so anyone who can reach this page can use it and see your Plex access. Keep it on your home network, or set <code>SAVERR_USER</code> and <code>SAVERR_PASSWORD</code>.</p>
+
   <section class="card" aria-label="Search">
     <fieldset class="types">
       <legend>Select Media Type</legend>
@@ -25,7 +27,7 @@
       <label><input type="radio" name="type" value="artist"> Artists</label>
     </fieldset>
 
-    <label id="search-label" class="field-label" for="search" title="Searches by first letter. Excluding 'The' and 'A'">Search Movie:</label>
+    <label id="search-label" class="field-label" for="search" title="Type the beginning of the title. The first letter must match; a leading 'The' or 'A' is ignored">Search Movie:</label>
     <div class="row">
       <input id="search" type="text" autocomplete="off" spellcheck="false" maxlength="200">
       <button id="btn-search" type="button" class="primary">Search</button>
@@ -109,7 +111,7 @@
       <summary>Enter server manually</summary>
       <label class="field-label" for="manual-server">Server (host:port)</label>
       <input id="manual-server" type="text" placeholder="192.168.1.10:32400" autocomplete="off">
-      <label class="field-label" for="manual-token">Server token (optional, defaults to your account token)</label>
+      <label class="field-label" for="manual-token">Server access token (required)</label>
       <input id="manual-token" type="password" autocomplete="off">
       <div class="row"><button id="btn-manual" type="button" class="primary">Save</button></div>
     </details>
@@ -133,8 +135,9 @@
         <span id="folders-status" class="status"></span>
       </div>
     </details>
-    <label class="check"><input id="opt-ssl" type="checkbox"> SSL required (HTTPS to the server; certificate errors ignored)</label>
-    <label class="check"><input id="opt-log" type="checkbox"> Debug logging (writes saverrLog.txt in the config folder)</label>
+    <label class="check"><input id="opt-ssl" type="checkbox"> Use HTTPS to connect to the Plex server</label>
+    <label id="opt-insecure-row" class="check" hidden><input id="opt-insecure" type="checkbox"> Allow self-signed certificates (less secure)</label>
+    <label class="check"><input id="opt-log" type="checkbox"> Log errors to a file (saverrLog.txt in the config folder)</label>
 
     <div class="row">
       <button id="btn-test" type="button" class="primary">Test connection</button>
@@ -142,7 +145,7 @@
     </div>
 
     <footer class="dlg-foot">
-      <a href="https://github.com/ninthwalker/saverr" target="_blank" rel="noopener noreferrer">Help</a>
+      <a href="https://github.com/bjjnbbq-ninja/saverr" target="_blank" rel="noopener noreferrer">Help</a>
       <span id="settings-version" class="muted"></span>
       <button id="btn-close" type="submit" class="primary">Close</button>
     </footer>

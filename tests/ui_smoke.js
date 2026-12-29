@@ -15,7 +15,7 @@ async function until(fn, ms = 15000) {
 
 (async () => {
   // Configure the server through the API first (the settings dialog needs showModal, absent in jsdom).
-  await fetch(base + '/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+  await fetch(base + '/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Saverr-Request': '1' },
     body: JSON.stringify({ server: '127.0.0.1:32499', server_token: 'srvtoken' }) });
 
   const html = await (await fetch(base + '/')).text();
@@ -75,7 +75,8 @@ async function until(fn, ms = 15000) {
   $('search').value = 'daft'; click('btn-search');
   check(await until(() => $('episodes').options.length > 0), 'albums and tracks populated');
   check([...$('seasons').options].map((o) => o.text).join('|') === 'All Albums|Discovery|Homework', 'albums + All Albums');
-  check([...$('episodes').options].map((o) => o.text).join('|') === 'One More Time|Aerodynamic|All Tracks', 'tracks + All Tracks');
+  check([...$('episodes').options].map((o) => o.text).join('|') === 'All Tracks|One More Time|Aerodynamic', 'All Tracks first, then the tracks');
+  check($('episodes').selectedIndex === 1 && $('media-title').textContent === 'One More Time', 'first real track is the default');
 
   console.log('[pause / cancel UI]');
   w.document.querySelector('input[value="movie"]').checked = true;
@@ -104,6 +105,18 @@ async function until(fn, ms = 15000) {
   check($('folders').querySelector('summary').textContent === 'Folders per media type' && !$('folders').open, 'collapsible "Folders per media type" section, closed while on defaults');
   check(/do not need to change anything/i.test($('folders').textContent), 'section says no input is required');
   check(!/incomplete/i.test($('settings').textContent), 'incomplete folder is not mentioned in the UI');
+  check(!$('open-warning').hidden && /No login is set/.test($('open-warning').textContent), 'warning banner shown while no login is configured');
+  check($('opt-insecure-row').hidden && !$('opt-ssl').checked, 'self-signed option hidden while HTTPS is off');
+  $('opt-ssl').checked = true; change('opt-ssl');
+  check(!$('opt-insecure-row').hidden, 'self-signed option appears when HTTPS is ticked');
+  $('opt-ssl').checked = false; change('opt-ssl');
+  await sleep(200);
+  check(/Use HTTPS/.test($('opt-ssl').parentElement.textContent) && !/SSL required/.test($('settings').textContent), 'HTTPS option labelled clearly');
+  check(/Log errors to a file/.test($('opt-log').parentElement.textContent), 'log option labelled clearly');
+  check($('settings').querySelector('footer a').href === 'https://github.com/bjjnbbq-ninja/saverr', 'Help link points at this project');
+  $('manual-server').value = '10.9.9.9:32400'; $('manual-token').value = '';
+  click('btn-manual');
+  check(await until(() => /access token/i.test($('server-status').textContent)), 'manual server needs its own token: ' + $('server-status').textContent);
   $('path-show').value = '../escape';
   click('btn-folders');
   check(await until(() => /must be inside|cannot contain/i.test($('folders-status').textContent)), 'bad folder rejected: ' + $('folders-status').textContent);

@@ -27,6 +27,13 @@ services:
       # (If such a folder is a separate volume from /downloads, finished files are copied across instead
       # of renamed, which takes longer for very large files.)
     restart: unless-stopped
+    # Give a running download time to pause and flush its partial file when the container stops.
+    stop_grace_period: 15s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
     read_only: true
     tmpfs: ["/tmp"]
     cap_drop: [ALL]

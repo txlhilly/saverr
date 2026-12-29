@@ -5,8 +5,8 @@
 const $ = (id) => document.getElementById(id);
 
 const TYPES = {
-  movie:  { searchLabel: 'Search Movie:',     hint: "Searches by first letter. Excluding 'The' and 'A'", found: 'Movies' },
-  show:   { searchLabel: 'Search TV Show:',   hint: "Searches by first letter. Excluding 'The' and 'A'", found: 'TV Shows', parent: 'Season:', child: 'Episode:' },
+  movie:  { searchLabel: 'Search Movie:',     hint: "Type the beginning of the title. The first letter must match; a leading 'The' or 'A' is ignored", found: 'Movies' },
+  show:   { searchLabel: 'Search TV Show:',   hint: "Type the beginning of the title. The first letter must match; a leading 'The' or 'A' is ignored", found: 'TV Shows', parent: 'Season:', child: 'Episode:' },
   artist: { searchLabel: 'Search Artist:',    hint: 'Searches by artist name', found: 'Artists', parent: 'Album:', child: 'Track:' },
 };
 
@@ -25,6 +25,8 @@ const S = {
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {} };
+  // Required by the server on every state-changing request (blocks requests forged by other websites).
+  if (init.method !== 'GET') init.headers['X-Saverr-Request'] = '1';
   if (opts.body !== undefined) {
     init.headers['Content-Type'] = 'application/json';
     init.body = JSON.stringify(opts.body);
@@ -44,7 +46,7 @@ async function api(path, opts = {}) {
 function byteSize(n) {
   const sfx = ['B', 'KB', 'MB', 'GB', 'TB', 'PB'];
   let i = 0;
-  while (n > 1024 && i < sfx.length - 1) { n /= 1024; i++; }
+  while (n >= 1024 && i < sfx.length - 1) { n /= 1024; i++; }
   return `${n.toFixed(1)} ${sfx[i]}`;
 }
 
@@ -213,13 +215,9 @@ async function onParentChange() {
     }));
     let preselect = 0;
     if (S.children.length >= 2) {
-      if (isShow) {
-        // TV: "All Episodes" first, but the first real episode stays the default (like Season).
-        opts.unshift({ label: 'All Episodes', value: 'all' });
-        preselect = 1;
-      } else {
-        opts.push({ label: 'All Tracks', value: 'all' });
-      }
+      // "All Episodes" / "All Tracks" go first, but the first real item stays the default (like Season).
+      opts.unshift({ label: isShow ? 'All Episodes' : 'All Tracks', value: 'all' });
+      preselect = 1;
     }
     setOptions($('episodes'), opts, preselect);
     $('thumb').hidden = !item.has_thumb;
@@ -281,7 +279,11 @@ function startPolling() {
   pollStatus();
 }
 
+// Do not poll the server while the tab is in the background; catch up as soon as it is shown again.
+document.addEventListener('visibilitychange', () => { if (!document.hidden && S.timer) pollStatus(); });
+
 async function pollStatus() {
+  if (document.hidden) return;
   try {
     const j = await api('/download/status');
     S.job = j;
@@ -325,6 +327,7 @@ function renderJob(j) {
       } else {
         const speed = j.speed_bps ? ` at ${byteSize(j.speed_bps)}/s` : '';
         prog.textContent = `${byteSize(j.bytes_done)} of ${byteSize(j.bytes_total)} (${j.percent}%)${speed}${eta(j.eta_secs)}`;
+        if (j.message) { prog.textContent = j.message; prog.className = 'dl-progress paused'; }
       }
       bar.hidden = false;
       bar.value = j.percent;
@@ -400,7 +403,10 @@ async function loadSettings() {
   // Open the section only when something has been changed from the defaults.
   $('folders').open = ['movie', 'show', 'artist'].some((t) => s.paths[t] !== s.defaults[t]);
   $('opt-ssl').checked = s.ssl;
+  $('opt-insecure').checked = s.allow_insecure;
+  $('opt-insecure-row').hidden = !s.ssl;
   $('opt-log').checked = s.logging;
+  $('open-warning').hidden = !!s.login_enabled;
   $('settings-version').textContent = `Ver. ${s.version}`;
   status($('link-status'), s.has_user_token ? 'Plex account linked' : 'Not linked', s.has_user_token ? 'ok' : '');
   return s;
@@ -420,6 +426,7 @@ async function linkPlex() {
   status(st, 'Requesting code ...');
   try {
     const pin = await api('/auth/pin', { method: 'POST' });
+    if (!/^https?:\/\//i.test(pin.auth_url)) throw new Error('Unexpected link from the server');
     $('link-url').href = pin.auth_url;
     $('link-code').textContent = pin.code;
     $('link-box').hidden = false;
@@ -484,9 +491,9 @@ async function useServer() {
 async function saveManual() {
   const st = $('server-status');
   try {
-    const body = { server: $('manual-server').value };
-    if ($('manual-token').value) body.server_token = $('manual-token').value;
-    await api('/settings', { method: 'POST', body });
+    const token = $('manual-token').value.trim();
+    if (!token) throw new Error('Enter the server access token.');
+    await api('/settings', { method: 'POST', body: { server: $('manual-server').value, server_token: token } });
     $('manual-token').value = '';
     await loadSettings();
     status(st, 'Server Saved!', 'ok');
@@ -513,7 +520,7 @@ async function testConnection() {
   const st = $('test-status');
   status(st, 'Testing ...');
   try {
-    const r = await api('/servers/test');
+    const r = await api('/servers/test', { method: 'POST' });
     status(st, `Connected: ${r.server}`, 'ok');
   } catch (e) { status(st, e.message, 'bad'); }
 }
@@ -551,7 +558,11 @@ async function init() {
   $('btn-manual').addEventListener('click', saveManual);
   $('btn-test').addEventListener('click', testConnection);
   $('btn-folders').addEventListener('click', saveFolders);
-  $('opt-ssl').addEventListener('change', (e) => saveOption({ ssl: e.target.checked }));
+  $('opt-ssl').addEventListener('change', (e) => {
+    $('opt-insecure-row').hidden = !e.target.checked;
+    saveOption({ ssl: e.target.checked });
+  });
+  $('opt-insecure').addEventListener('change', (e) => saveOption({ allow_insecure: e.target.checked }));
   $('opt-log').addEventListener('change', (e) => saveOption({ logging: e.target.checked }));
   $('settings').addEventListener('close', onSettingsClosed);
 

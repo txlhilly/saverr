@@ -38,7 +38,7 @@ fn healthcheck(cfg: &AppConfig) -> i32 {
     }
 }
 
-#[tokio::main]
+#[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
     let cfg = AppConfig::load()?;
 
@@ -59,7 +59,7 @@ async fn main() -> Result<()> {
     let logger = Arc::new(Logger::new(cfg.config_dir.clone(), settings.clone()));
     let state = AppState {
         tv: Arc::new(PlexTv::new(&cfg.plex_tv_url)),
-        downloads: Arc::new(DownloadManager::new(logger.clone())),
+        downloads: Arc::new(DownloadManager::new(logger.clone(), cfg.tuning.clone())),
         logger,
         settings: settings.clone(),
         cfg: Arc::new(cfg.clone()),
@@ -70,6 +70,17 @@ async fn main() -> Result<()> {
         tracing::warn!("{e}");
     }
 
+    // Abandoned partial files (older than a week) are cleaned up; recent ones stay resumable.
+    {
+        let dir = cfg.download_dir.join("incomplete");
+        if let Ok(n) = tokio::task::spawn_blocking(move || download::cleanup_incomplete(&dir)).await {
+            if n > 0 {
+                tracing::info!("removed {n} abandoned partial file(s) from the incomplete folder");
+            }
+        }
+    }
+
+    let downloads = state.downloads.clone();
     let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind)
         .await
@@ -86,7 +97,12 @@ async fn main() -> Result<()> {
         tracing::warn!("Web UI login is disabled. Set SAVERR_USER and SAVERR_PASSWORD, or keep this port off untrusted networks.");
     }
 
-    axum::serve(listener, app).with_graceful_shutdown(shutdown_signal()).await?;
+    axum::serve(listener, app)
+        .with_graceful_shutdown(async move {
+            shutdown_signal().await;
+            downloads.shutdown().await;
+        })
+        .await?;
     Ok(())
 }
 

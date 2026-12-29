@@ -7,6 +7,15 @@ Serves just enough of the JSON API that Saverr uses:
 
 Files are generated on the fly (deterministic bytes), support HTTP Range, and any part whose
 path contains "slow" is throttled so pause/resume/cancel can be tested.
+
+Hostile / failure modes, selected by part file name (see PARTS below):
+  wrongsize    body shorter than the size the metadata declares
+  flaky        first request is cut off half way (then behaves)
+  fail500      always HTTP 500
+  stall        sends 10000 bytes then hangs until GET /__control?stall_off=1
+  badrange     answers a Range request with a Content-Range that starts at 0 (and the whole body)
+  redirect-evil  302 to a second listener (PORT+1) that records every header it receives
+  children of rating key 98 are an oversized JSON document, of 99 a redirect to the evil listener
 Usage: mock_plex.py PORT
 """
 import hashlib
@@ -21,7 +30,8 @@ SERVER_TOKEN = "srvtoken"
 USER_TOKEN = "usertoken123"
 PORT = int(sys.argv[1]) if len(sys.argv) > 1 else 32499
 
-STATS = {"ranges": [], "pin_polls": 0}
+EVIL_PORT = PORT + 1
+STATS = {"ranges": [], "pin_polls": 0, "paths": [], "hits": {}, "evil": [], "fullgets": {}, "stall_off": False}
 
 
 def part(pid, name, size, file):
@@ -46,6 +56,24 @@ MOVIES = {
                part=part(103, "2001.mkv", 50_000, "/data/Movies/2001/2001.mkv")),
     "14": dict(title="Missing File Movie", year=2020, summary="404 on download.", contentRating="PG", rating=1.0,
                part=part(104, "missing.mkv", 1000, "/data/Movies/Missing/missing.mkv")),
+    "16": dict(title="Wrong Size", year=2022, summary="Metadata size lies.", contentRating="PG", rating=1.0,
+               part=part(106, "wrongsize.mkv", 1000, "/data/Movies/Wrong/wrongsize.mkv")),
+    "17": dict(title="Traversal Test", year=2022, summary="Part key escapes.", contentRating="PG", rating=1.0,
+               part={"id": 107, "key": "/library/parts/9/1/../../../etc/passwd", "file": "/data/x/evil.mkv", "size": 100}),
+    "18": dict(title="Percent Traversal", year=2022, summary="Encoded dots.", contentRating="PG", rating=1.0,
+               part={"id": 108, "key": "/library/parts/9/%2e%2e/%2e%2e/etc/passwd", "file": "/data/x/evil2.mkv", "size": 100}),
+    "19": dict(title="Huge Movie", year=2022, summary="Larger than any disk.", contentRating="PG", rating=1.0,
+               part=part(109, "huge.mkv", 10_000_000_000_000, "/data/Movies/Huge/huge.mkv")),
+    "41": dict(title="Flaky Movie", year=2022, summary="Connection drops once.", contentRating="PG", rating=1.0,
+               part=part(141, "flaky-movie.mkv", 300_000, "/data/Movies/Flaky/flaky-movie.mkv")),
+    "42": dict(title="Fail Movie", year=2022, summary="HTTP 500.", contentRating="PG", rating=1.0,
+               part=part(142, "fail500.mkv", 5000, "/data/Movies/Fail/fail500.mkv")),
+    "43": dict(title="Stall Movie", year=2022, summary="Hangs.", contentRating="PG", rating=1.0,
+               part=part(143, "stall.mkv", 100_000, "/data/Movies/Stall/stall.mkv")),
+    "44": dict(title="Badrange Movie", year=2022, summary="Wrong Content-Range.", contentRating="PG", rating=1.0,
+               part=part(144, "slow-badrange.mkv", 2_000_000, "/data/Movies/Bad/slow-badrange.mkv")),
+    "45": dict(title="Redirect Movie", year=2022, summary="Redirects elsewhere.", contentRating="PG", rating=1.0,
+               part=part(145, "redirect-evil.mkv", 5000, "/data/Movies/Redir/redirect-evil.mkv")),
     "15": dict(title="Slow Movie", year=2021, summary="Throttled for pause tests.", contentRating="PG", rating=5.0,
                part=part(105, "slow-movie.mkv", 2_000_000, "/data/Movies/Slow/slow-movie.mkv")),
 }
@@ -141,11 +169,17 @@ class H(BaseHTTPRequestHandler):
             return self.send_json([
                 {"name": "Mock Plex", "provides": "server", "owned": True, "accessToken": SERVER_TOKEN,
                  "clientIdentifier": "mock-machine-id",
+                 "connections": [{"protocol": "http", "address": "127.0.0.1", "port": PORT, "local": True, "relay": False,
+                                  "uri": f"http://127.0.0.1:{PORT}"}]},
+                {"name": "NoToken Plex", "provides": "server", "owned": False, "clientIdentifier": "mock-notoken",
                  "connections": [{"protocol": "http", "address": "127.0.0.1", "port": PORT, "local": True, "relay": False}]},
                 {"name": "A Player", "provides": "player,client", "owned": True, "clientIdentifier": "x", "connections": []},
             ])
         if path == "/__stats":
             return self.send_json(STATS)
+        if path == "/__control":
+            STATS["stall_off"] = q.get("stall_off", ["0"])[0] == "1"
+            return self.send_json({"ok": True})
 
         # ---- PMS (token required) ----
         if self.headers.get("X-Plex-Token") != SERVER_TOKEN:
@@ -182,6 +216,30 @@ class H(BaseHTTPRequestHandler):
             return self.send_json(mc(Metadata=[]))
 
         parts = [s for s in path.split("/") if s]
+        if path == "/library/metadata/99/children":  # metadata request that redirects off-host
+            self.send_response(302)
+            self.send_header("Location", f"http://127.0.0.1:{EVIL_PORT}/steal-meta")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
+        if path == "/library/metadata/98/children":  # oversized answer (> 64 MiB)
+            total = 70 * 1024 * 1024
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(total))
+            self.end_headers()
+            try:
+                self.wfile.write(b'{"MediaContainer":{"Metadata":[')
+                chunk = b" " * 65536
+                sent = 32
+                while sent < total:
+                    n = min(len(chunk), total - sent)
+                    self.wfile.write(chunk[:n])
+                    sent += n
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            self.close_connection = True
+            return
         if parts[:2] == ["library", "metadata"] and len(parts) >= 3:
             rk = parts[2]
             sub = parts[3] if len(parts) > 3 else None
@@ -227,21 +285,49 @@ class H(BaseHTTPRequestHandler):
             return self.deny(404)
 
         if parts[:2] == ["library", "parts"]:
+            STATS["paths"].append(self.path)
+            STATS["hits"][path] = STATS["hits"].get(path, 0) + 1
             if path not in PARTS or "missing" in path:
                 return self.deny(404)
+            if "fail500" in path:
+                return self.deny(500)
+            if "redirect-evil" in path:
+                self.send_response(302)
+                self.send_header("Location", f"http://127.0.0.1:{EVIL_PORT}/steal")
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             p_ = PARTS[path]
             data = content(path, p_["size"])
+            if "wrongsize" in path:
+                data = data[:900]
             start = 0
             rng = self.headers.get("Range")
             if rng and rng.startswith("bytes="):
                 start = int(rng[6:].split("-")[0])
                 STATS["ranges"].append(start)
                 if start >= len(data):
-                    self.send_response(416)
-                    self.send_header("Content-Length", "0")
-                    self.end_headers()
-                    return
+                    if "stall" in path and not STATS["stall_off"]:
+                        pass  # keep the connection hanging below, like a stuck server
+                    else:
+                        self.send_response(416)
+                        self.send_header("Content-Length", "0")
+                        self.end_headers()
+                        return
+            else:
+                STATS["fullgets"][path] = STATS["fullgets"].get(path, 0) + 1
             body = data[start:]
+            if "badrange" in path and rng:
+                # Lie: claim to start at 0 and send the whole file as if it were the requested range.
+                self.send_response(206)
+                self.send_header("Content-Length", str(len(data)))
+                self.send_header("Content-Range", f"bytes 0-{len(data) - 1}/{len(data)}")
+                self.end_headers()
+                try:
+                    self.wfile.write(data)
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             self.send_response(206 if rng else 200)
             self.send_header("Content-Type", "application/octet-stream")
             self.send_header("Content-Length", str(len(body)))
@@ -250,19 +336,59 @@ class H(BaseHTTPRequestHandler):
             self.send_header("Accept-Ranges", "bytes")
             self.end_headers()
             slow = "slow" in path
+            cut = None
+            if "flaky" in path and STATS["hits"][path] == 1:
+                cut = len(body) // 2  # drop the connection half way, once
             try:
+                sent = 0
                 for i in range(0, len(body), 8192):
-                    self.wfile.write(body[i:i + 8192])
+                    if cut is not None and sent >= cut:
+                        self.wfile.flush()
+                        self.close_connection = True
+                        return
+                    if "stall" in path and not STATS["stall_off"] and start + sent >= 10000:
+                        self.wfile.flush()
+                        end_at = time.time() + 60
+                        while not STATS["stall_off"] and time.time() < end_at:
+                            time.sleep(0.1)
+                        if not STATS["stall_off"]:
+                            return
+                    chunk = body[i:i + 8192]
+                    self.wfile.write(chunk)
+                    sent += len(chunk)
                     if slow:
                         self.wfile.flush()
                         time.sleep(0.02)
+                if "stall" in path and not STATS["stall_off"] and len(body) == 0:
+                    end_at = time.time() + 60
+                    while not STATS["stall_off"] and time.time() < end_at:
+                        time.sleep(0.1)
             except (BrokenPipeError, ConnectionResetError):
                 pass
             return
         self.deny(404)
 
 
+class Evil(BaseHTTPRequestHandler):
+    """Stands in for an attacker's server: records what a redirect would leak."""
+
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        STATS["evil"].append({"path": self.path, "headers": {k.lower(): v for k, v in self.headers.items()}})
+        body = b"{}"
+        self.send_response(200)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
 if __name__ == "__main__":
+    evil = ThreadingHTTPServer(("127.0.0.1", EVIL_PORT), Evil)
+    evil.daemon_threads = True
+    threading.Thread(target=evil.serve_forever, daemon=True).start()
     srv = ThreadingHTTPServer(("127.0.0.1", PORT), H)
     srv.daemon_threads = True
     print(f"mock plex on {PORT}", flush=True)

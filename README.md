@@ -49,7 +49,11 @@ In Saverr, open Settings and expand **Folders per media type**. Each box already
 - Missing folders are created automatically, as the same non-root user the container runs as, so they are owned by that user (mode 755). If a parent folder is not writable by that user you get a clear error.
 - TV and music downloads keep their layout, for example `/downloads/tv-shows/Show/Season 1/`.
 - Like SABnzbd, unfinished files are kept apart from finished ones (in `incomplete/`) and moved into the final folder only when complete, so Radarr, Sonarr or a media server only ever see finished files. If the final folder is a separate volume from `/downloads`, the file is copied across instead of renamed, which takes longer for very large files; the copy uses a temporary name so nothing half-written appears under the final name.
-- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them.
+- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them. A partial file is only resumed if it belongs to the same Plex item and size (a small `.part.meta` file next to it records that) and the server continues exactly where it stopped; otherwise Saverr starts that file over.
+- Network trouble (dropped connection, stalled transfer, HTTP 5xx) is retried automatically up to 3 times, resuming where it left off. If it still fails, the partial file is **kept** and the message says so. Only **Cancel** deletes partial files. Finished files are always kept.
+- Before it starts, Saverr checks there is enough free space (on the incomplete folder and, if it is a different volume, the destination) and fails with a clear message instead of filling the disk. A finished file is checked against the size Plex reported before it gets its final name.
+- If a single movie, episode or track would overwrite a file with the same name: the same file (same size) is skipped; a different file is saved as `name (2).ext`. Existing files are never overwritten.
+- Partial files older than 7 days are removed from `incomplete/` at startup.
 
 ## Configuration
 
@@ -64,7 +68,21 @@ Everything is set in `.env` (copy `example.env`) or `docker-compose.yml`. All of
 
 To change the web UI port, edit `ports:` in `docker-compose.yml` (the number before the colon). The app always listens on 9393 inside the container, keeps its settings in `/config`, and saves to `/downloads`; those are fixed. To see more detail in the logs, uncomment `RUST_LOG: debug` in the compose file and run `docker compose logs -f saverr`.
 
-**Security.** Anyone who can open the UI can browse your Plex library and write files to your download folder. If the port is reachable by anyone you do not trust, set `SAVERR_USER`/`SAVERR_PASSWORD` and put it behind HTTPS (a reverse proxy), because Basic auth is sent in clear text over plain HTTP. Tokens are never sent to the browser; thumbnails are proxied through the server. The container runs as a non-root user with a read-only root filesystem.
+## Security
+
+- **No login by default.** Saverr works out of the box without a login, and shows a warning banner while none is set. Anyone who can open the page can browse your Plex library and write files to your download folder, so keep the port on your home network, or set `SAVERR_USER` and `SAVERR_PASSWORD`. Basic auth is sent in clear text over plain HTTP, so put it behind HTTPS (a reverse proxy) if it is reachable from outside.
+- **Protection while no login is set.** Websites you visit cannot drive a Saverr on your network: every state-changing request must carry a custom header and, if the browser sends an `Origin`, it must match; and requests are refused unless the address in the browser is an IP address, `localhost`, a single-word name (`optiplex`) or ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa` or `.localdomain` (this stops DNS-rebinding attacks). **If you reach Saverr through your own domain name (a reverse proxy), set `SAVERR_USER` and `SAVERR_PASSWORD`**; once a login is set, the address restriction is lifted.
+- **Tokens.** Plex tokens are never sent to the browser and are stored in `settings.json` (owner-only). Pointing Saverr at a different server requires entering that server's own token in the same step, so a token saved for one server is never sent to an address you typed in. Redirects to a different host or port are not followed, so Plex tokens cannot be forwarded elsewhere. Error messages shown in the browser are short; detail goes to the log.
+- **HTTPS to Plex.** "Use HTTPS" verifies the server's certificate. When you pick a server from the list Saverr uses the `*.plex.direct` address plex.tv provides, which has a valid certificate. If you run your own self-signed certificate, tick **Allow self-signed certificates (less secure)**. (Installs from before this option existed that had "SSL required" ticked keep accepting any certificate until you save the option explicitly.)
+- **Hardening.** Part paths from Plex are validated (no `..`, no encoded dots or slashes), file names are sanitised, JSON answers from Plex are capped at 64 MiB, the container runs as a non-root user with a read-only root filesystem and no capabilities, and the page is served with a strict Content-Security-Policy.
+
+## Troubleshooting
+
+- **"cannot create /config" or "cannot write" at startup:** the folder mounted there is not writable by the user the container runs as. The message names that user; either `chown` the folder to it or set `PUID`/`PGID` in `.env`.
+- **`settings.json` is damaged:** Saverr moves it to `settings.json.bak`, starts with empty settings and logs a warning. Set up Plex again in Settings (or copy values back from the `.bak` file).
+- **"Blocked: unexpected Host header":** you opened Saverr through a custom domain without a login set. Use the IP address or local name, or set `SAVERR_USER` and `SAVERR_PASSWORD`.
+- **Not enough free space / "partial file was kept":** free space, then start the same download again; it resumes.
+- **Browser shows an old page after an upgrade:** reload; the app files are revalidated on every load.
 
 ## What was kept, what changed
 
@@ -76,15 +94,15 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 | "All Seasons" (Plex's "All episodes") / "All Episodes" / "All Albums" / "All Tracks" bulk downloads | Same, same layout under the media folder: `Show/Season N/file`, `Artist/Album/file`; single items go straight into it |
 | Skip files that already exist in bulk jobs | Same, and the UI reports how many were skipped |
 | Windows BITS transfer, pause/resume/cancel, ETA | Built-in downloader: real pause/resume via HTTP `Range`, cancel deletes partial files and keeps finished ones, progress, speed, ETA, empty-folder cleanup |
-| 30 s timeout waiting for a download to start; 404 message | Same (plus a 60 s stall timeout) |
+| 30 s timeout waiting for a download to start; 404 message | Same, plus a 60 s stall timeout, 3 automatic retries with resume, and size verification |
 | plex.tv username/password (`users/sign_in.xml`) | plex.tv PIN link flow (works with 2FA, password never touches Saverr) or pasted token |
 | `plex.tv/pms/servers` and an `ipinfo.io` lookup to guess local vs remote | `plex.tv/api/v2/resources`; you pick the connection (local / remote / relay). No third-party lookup |
-| "SSL Required" checkbox (HTTPS + ignore cert errors) | Same checkbox, same meaning, applied immediately (no restart) |
-| "Debug logging" to `saverrLog.txt` | Same, in the config folder; errors always go to the container log |
+| "SSL Required" checkbox (HTTPS + ignore cert errors) | "Use HTTPS" (certificate verified) plus a separate "Allow self-signed certificates" option; applied immediately (no restart) |
+| "Debug logging" to `saverrLog.txt` | "Log errors to a file" in the config folder (rotated at 1 MiB); errors always go to the container log |
 | Folder picker for download path | Default folder is the mounted `/downloads` volume, with editable Movies / TV Shows / Albums subfolders and an automatic `incomplete` staging folder (see [Where downloaded files go](#where-downloaded-files-go)) |
 | `saverrSettings.xml` (Clixml) | `settings.json` |
 | 200-file BITS job limit | Removed (it was a BITS limitation) |
-| Blocks closing the app mid-download | Not needed. A page refresh re-attaches to the running download. Stopping the container keeps `.part` files, and the next download of the same item resumes from them |
+| Blocks closing the app mid-download | Not needed. A page refresh re-attaches to the running download. Stopping the container pauses the download and keeps the `.part` file; the next download of the same item resumes from it |
 
 Deliberate improvements: bulk jobs take the first file of each item (not every duplicate version); ids and Plex-supplied paths are validated and file names sanitised (`..`, separators and Windows-invalid characters cannot escape the download folder); one download runs at a time, as before.
 
@@ -95,21 +113,23 @@ Not carried over: the original's artist code path contained unused leftovers (`$
 ```bash
 cargo test                                            # unit tests
 cargo build --release --features dev-overrides        # testing build, see below
-python3 tests/smoke_test.py target/release/saverr     # end-to-end API test against tests/mock_plex.py (91 checks)
+python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode (137 checks)
+python3 tests/security_test.py target/release/saverr  # no-login protections, shutdown/resume (35 checks)
 ```
 
-`tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files). `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
+`tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files) with hostile and failing modes: cross-host redirects (it records what a second listener receives), oversized JSON, `..` and `%2e%2e` part keys, a wrong `Content-Range`, dropped and stalled connections, HTTP 500, and a size that disagrees with the metadata. `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
 
 The `dev-overrides` cargo feature exists only so the tests can point the app at temporary folders, another port and the mock plex.tv. The normal build, including the Docker image, ignores those settings; it always uses `/config`, `/downloads` and port 9393.
 
 ### API (used by the UI)
 
-`GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `GET /api/auth/pin/check`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `GET /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`.
+`GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `GET /api/auth/pin/check`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `POST /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`. Every request other than GET must send the header `X-Saverr-Request: 1` (the UI does; add it to scripts and curl).
 
 ## Known limits
 
-- Verified against a mock Plex server built from the documented JSON API, not against a live Plex Media Server. If your server returns something unexpected, enable **Debug logging** and check `saverrLog.txt`.
-- The Dockerfile and compose file were written but not built in the authoring environment (no Docker available there). The Rust binary, tests and UI were all built and run.
+- The automated tests run against a mock Plex server built from the documented JSON API. The maintainer has used the app, including movie downloads, against a live Plex Media Server; TV and music paths have had less real-world use. If your server returns something unexpected, tick **Log errors to a file** and check `saverrLog.txt`.
+- The Docker image was built and run by the maintainer on Ubuntu; the Dockerfile and compose file were not built in the environment where the code was written (no Docker there), and the test suites do not run inside a container.
+- Search matches the beginning of a title (first letter must match), as in the original; it does not search inside titles.
 - Plex relay connections are listed but are bandwidth-limited by Plex; prefer a local or direct remote connection.
 
 ## AI disclosure

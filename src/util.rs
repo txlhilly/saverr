@@ -49,12 +49,32 @@ pub fn is_valid_id(id: &str) -> bool {
 /// Part keys come back from the Plex server (e.g. `/library/parts/123/456/file.mkv`).
 /// We only follow ones that stay inside `/library/`.
 pub fn is_valid_part_key(key: &str) -> bool {
-    key.starts_with("/library/")
-        && !key.contains("..")
-        && !key.contains("//")
-        && key
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'%' | b'~' | b'+' | b' '))
+    if !(key.starts_with("/library/") && !key.contains("..") && !key.contains("//")) {
+        return false;
+    }
+    let bytes = key.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'%' {
+            // Allow ordinary percent-escapes (spaces etc.) but not ones that decode to `.`, `/`, `\`
+            // or NUL, which URL parsers would turn back into path traversal.
+            let hex = key.get(i + 1..i + 3).unwrap_or("");
+            if hex.len() != 2 || !hex.bytes().all(|h| h.is_ascii_hexdigit()) {
+                return false;
+            }
+            if matches!(hex.to_ascii_lowercase().as_str(), "2e" | "2f" | "5c" | "00") {
+                return false;
+            }
+            i += 3;
+            continue;
+        }
+        if !(b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'.' | b'~' | b'+' | b' ')) {
+            return false;
+        }
+        i += 1;
+    }
+    true
 }
 
 /// Validate a user-entered download folder and return it relative to `root` ("" = root itself).
@@ -96,7 +116,7 @@ pub fn byte_size(n: u64) -> String {
     const SUFFIX: [&str; 6] = ["B", "KB", "MB", "GB", "TB", "PB"];
     let mut v = n as f64;
     let mut i = 0;
-    while v > 1024.0 && i < SUFFIX.len() - 1 {
+    while v >= 1024.0 && i < SUFFIX.len() - 1 {
         v /= 1024.0;
         i += 1;
     }
@@ -152,6 +172,12 @@ mod tests {
         assert!(!is_valid_part_key("http://evil/x"));
         assert!(!is_valid_part_key("/other/path"));
         assert!(!is_valid_part_key("/library/parts/1?X-Plex-Token=a"));
+        assert!(!is_valid_part_key("/library/parts/%2e%2e/%2E%2e/sections"));
+        assert!(!is_valid_part_key("/library/parts/1%2fsecret"));
+        assert!(!is_valid_part_key("/library/parts/1%5Csecret"));
+        assert!(!is_valid_part_key("/library/parts/1%zz"));
+        assert!(!is_valid_part_key("/library/parts/1%"));
+        assert!(is_valid_part_key("/library/parts/1/2/My%20Movie%20%281999%29.mkv"));
     }
 
     #[test]
@@ -178,7 +204,8 @@ mod tests {
     #[test]
     fn byte_size_formats() {
         assert_eq!(byte_size(0), "0.0 B");
-        assert_eq!(byte_size(1024), "1024.0 B");
+        assert_eq!(byte_size(1023), "1023.0 B");
+        assert_eq!(byte_size(1024), "1.0 KB");
         assert_eq!(byte_size(1536), "1.5 KB");
         assert_eq!(byte_size(5 * 1024 * 1024 * 1024), "5.0 GB");
     }

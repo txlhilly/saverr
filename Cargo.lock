@@ -1023,6 +1023,7 @@ dependencies = [
  "base64 0.22.1",
  "chrono",
  "futures-util",
+ "libc",
  "mime_guess",
  "reqwest",
  "rust-embed",

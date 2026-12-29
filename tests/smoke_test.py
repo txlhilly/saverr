@@ -43,6 +43,8 @@ def call(method, path, body=None, auth=True, raw=False):
     req = urllib.request.Request(BASE + path, data=data, method=method)
     if body is not None:
         req.add_header("Content-Type", "application/json")
+    if method != "GET":
+        req.add_header("X-Saverr-Request", "1")  # required on every state-changing request
     if auth:
         req.add_header("Authorization", AUTH)
     try:
@@ -57,6 +59,22 @@ def call(method, path, body=None, auth=True, raw=False):
             return e.code, json.loads(payload), e.headers
         except Exception:
             return e.code, payload, e.headers
+
+
+def call_raw(method, path, body=None, csrf=True, origin=None):
+    """Like call() but lets a test leave out the CSRF header or add an Origin."""
+    req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method=method)
+    req.add_header("Content-Type", "application/json")
+    req.add_header("Authorization", AUTH)
+    if csrf:
+        req.add_header("X-Saverr-Request", "1")
+    if origin:
+        req.add_header("Origin", origin)
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            return r.status, r.read(), r.headers
+    except urllib.error.HTTPError as e:
+        return e.code, e.read(), e.headers
 
 
 def expected(key, size):
@@ -90,7 +108,8 @@ def tree():
 def main():
     env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
                SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}",
-               SAVERR_USER="admin", SAVERR_PASSWORD="s3cret", RUST_LOG="warn")
+               SAVERR_USER="admin", SAVERR_PASSWORD="s3cret", RUST_LOG="warn",
+               SAVERR_STALL_SECS="1", SAVERR_RETRY_MS="100,100,100")
     # Older versions wrote the three folder fields as empty strings on every settings save.
     os.makedirs(CFG, exist_ok=True)
     with open(os.path.join(CFG, "settings.json"), "w") as f:
@@ -114,6 +133,17 @@ def main():
     code, body, hdr = call("GET", "/", raw=True)
     check(code == 200 and b"Saverr" in body, "index.html served")
     check("default-src 'self'" in (hdr.get("Content-Security-Policy") or ""), "CSP header present")
+    c, b, h = call("GET", "/app.js", raw=True)
+    etag = h.get("ETag")
+    check(c == 200 and etag and h.get("Cache-Control") == "no-cache", f"static assets revalidate (ETag {etag}, {h.get('Cache-Control')})")
+    req = urllib.request.Request(BASE + "/app.js", headers={"Authorization": AUTH, "If-None-Match": etag})
+    try:
+        urllib.request.urlopen(req, timeout=5)
+        not_modified = False
+    except urllib.error.HTTPError as e:
+        not_modified = e.code == 304
+    check(not_modified, "unchanged asset answered with 304")
+    check(b"bjjnbbq-ninja/saverr" in call("GET", "/", raw=True)[1], "Help link points at this project")
     for img in ("plex-logo.png", "loading.png", "settings.png", "favicon.ico"):
         c, b, h = call("GET", "/img/" + img, raw=True)
         check(c == 200 and len(b) > 100, f"image served: {img} ({h.get('Content-Type')})")
@@ -135,11 +165,12 @@ def main():
     _, s, _ = call("GET", "/api/settings")
     check(s["has_user_token"] and "user_token" not in s and "server_token" not in s, "tokens never exposed to the browser")
     _, sv, _ = call("GET", "/api/servers")
-    check(len(sv["servers"]) == 1 and sv["servers"][0]["name"] == "Mock Plex", "server list (players filtered out)")
+    check([x["name"] for x in sv["servers"]] == ["Mock Plex", "NoToken Plex"], "server list (players filtered out)")
     check("access_token" not in json.dumps(sv), "server access token not exposed")
     code, s, _ = call("POST", "/api/servers/select", {"id": "mock-machine-id", "connection": 0})
     check(code == 200 and s["configured"] and s["server"] == f"127.0.0.1:{MOCK_PORT}", "server selected and saved")
-    check(call("GET", "/api/servers/test")[1].get("ok") is True, "test connection ok")
+    check(call("POST", "/api/servers/test")[1].get("ok") is True, "test connection ok (POST)")
+    check(call("GET", "/api/servers/test")[0] in (404, 405), "test connection is no longer a GET")
     check(call("POST", "/api/auth/token", {"token": "bogus"})[0] == 502, "bad manual token rejected")
     check(call("POST", "/api/settings", {"server": "evil.com/x?y"})[0] == 400, "malformed server rejected")
     perms = oct(os.stat(os.path.join(CFG, "settings.json")).st_mode & 0o777)
@@ -313,6 +344,120 @@ def main():
     call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "13"})
     wait_job()
     check("movies/2001.mkv" in tree(), "after restoring the default, movies save to /downloads/movies again")
+
+    print("[CSRF header, token handling]")
+    code, _, _ = call_raw("POST", "/api/settings", {"logging": False}, csrf=False)
+    check(code == 403, "POST without the custom header is refused")
+    code, _, _ = call_raw("POST", "/api/settings", {"logging": False}, csrf=True, origin="http://evil.example")
+    check(code == 403, "POST with a foreign Origin is refused")
+    code, _, _ = call_raw("POST", "/api/settings", {"logging": False}, csrf=True, origin=BASE)
+    check(code == 200, "POST with a matching Origin is accepted")
+    code, body, _ = call("POST", "/api/settings", {"server": "127.0.0.1:9"})
+    check(code == 400 and "token" in body["error"], f"pointing at a new server without its token is refused ({body})")
+    check(call("GET", "/api/settings")[1]["server"] == f"127.0.0.1:{MOCK_PORT}", "server unchanged after the refused request")
+    code, body, _ = call("POST", "/api/settings", {"server": "127.0.0.1:1", "server_token": "x"})
+    check(code == 200, "new server with its own token accepted")
+    code, body, _ = call("POST", "/api/servers/test")
+    check(code == 502 and "refused" not in json.dumps(body).lower() and "tcp" not in json.dumps(body).lower(),
+          f"unreachable server gives a short error, no OS detail ({body})")
+    code, body, _ = call("POST", "/api/servers/select", {"id": "mock-notoken", "connection": 0})
+    check(code == 400 and "token" in body["error"], f"a server without an access token never falls back to the account token ({body})")
+    code, s, _ = call("POST", "/api/servers/select", {"id": "mock-machine-id", "connection": 0})
+    check(code == 200 and s["configured"] and s["allow_insecure"] is False, "re-selected the mock server; certificate checking on")
+    code, s, _ = call("POST", "/api/settings", {"ssl": True, "allow_insecure": True})
+    check(code == 200 and s["ssl"] and s["allow_insecure"], "self-signed option is saved separately from HTTPS")
+    code, s, _ = call("POST", "/api/settings", {"ssl": False, "allow_insecure": False})
+    check(s["ssl"] is False and s["allow_insecure"] is False and s["login_enabled"] is True, "settings expose login_enabled")
+
+    print("[hostile server: redirects, huge answers, bad part keys]")
+    def mock_stats():
+        return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__stats").read())
+    code, body, _ = call("GET", "/api/children?id=99")
+    check(code == 502, f"cross-host redirect on a metadata call is not followed ({code})")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "45"})
+    j = wait_job()
+    check(j["state"] == "failed", f"cross-host redirect on a download is not followed ({j['state']}: {j['message']})")
+    ev = mock_stats()["evil"]
+    check(ev == [], f"the other host received nothing (no token leaked): {ev}")
+    t0 = time.time()
+    code, body, _ = call("GET", "/api/children?id=98")
+    check(code == 502 and "too large" in json.dumps(body), f"oversized JSON answer refused ({code} {body}) in {time.time() - t0:.1f}s")
+    for rk, label in (("17", "'..' in the part key"), ("18", "'%2e%2e' in the part key")):
+        call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": rk})
+        j = wait_job()
+        check(j["state"] == "failed", f"{label} refused ({j['message']})")
+    check(not [p for p in mock_stats()["paths"] if "passwd" in p], "no request for a traversal path ever reached the server")
+    check(not [f for f in tree() if "passwd" in f or "evil" in f], "nothing written for those items")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "19"})
+    j = wait_job()
+    check(j["state"] == "failed" and "Not enough free space" in j["message"], f"insufficient disk space is reported up front ({j['message']})")
+    check(not [f for f in tree() if f.endswith(".part")], "no partial file created for it")
+
+    print("[reliability: retry, resume, verify]")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "41"})
+    j = wait_job()
+    check(j["state"] == "completed", f"dropped connection is retried automatically ({j['state']} {j['message']})")
+    check(read("movies", "flaky-movie.mkv") == expected("/library/parts/141/1/flaky-movie.mkv", 300_000), "retried file byte-exact")
+    check(any(r > 0 for r in mock_stats()["ranges"]), "the retry resumed with a Range request")
+    check(not [f for f in tree() if f.endswith((".part", ".meta"))], "no .part/.meta files after success")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "42"})
+    j = wait_job()
+    check(j["state"] == "failed" and "500" in j["message"], f"HTTP 500 retried, then reported ({j['message']})")
+    check(mock_stats()["hits"]["/library/parts/142/1/fail500.mkv"] == 4, "1 try + 3 retries")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "16"})
+    j = wait_job()
+    check(j["state"] == "failed" and "does not match" in j["message"], f"size different from the metadata is rejected ({j['message']})")
+    check("movies/wrongsize.mkv" not in tree(), "mismatching file never gets its final name")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "43"})
+    j = wait_job(timeout=60)
+    check(j["state"] == "failed" and "partial file was kept" in j["message"], f"stalled transfer fails after retries and says the partial was kept ({j['message']})")
+    kept = [f for f in tree() if f.startswith("incomplete/") and "stall.mkv" in f]
+    check(sorted(kept) == ["incomplete/movies/stall.mkv.part", "incomplete/movies/stall.mkv.part.meta"], f"partial + sidecar kept after failure: {kept}")
+    psize = os.path.getsize(os.path.join(DL, "incomplete", "movies", "stall.mkv.part"))
+    check(10000 <= psize < 100_000, f"partial holds the bytes received so far ({psize})")
+    urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__control?stall_off=1")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "43"})
+    j = wait_job()
+    check(j["state"] == "completed" and read("movies", "stall.mkv") == expected("/library/parts/143/1/stall.mkv", 100_000), "next attempt resumed the kept partial; byte-exact")
+    check(psize in mock_stats()["ranges"], f"resume started at byte {psize}, where the partial ended")
+    # A partial that belongs to a different item must not be continued.
+    os.makedirs(os.path.join(DL, "incomplete", "movies"), exist_ok=True)
+    with open(os.path.join(DL, "incomplete", "movies", "stall.mkv.part"), "wb") as f:
+        f.write(b"garbage that is not part of any real file")
+    os.remove(os.path.join(DL, "movies", "stall.mkv"))
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "43"})
+    j = wait_job()
+    check(j["state"] == "completed" and read("movies", "stall.mkv") == expected("/library/parts/143/1/stall.mkv", 100_000), "unrecognised partial (no sidecar) discarded; clean download")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "44"})
+    for _ in range(60):
+        _, j, _ = call("GET", "/api/download/status")
+        if j["state"] == "transferring" and j["bytes_done"] > 50_000:
+            break
+        time.sleep(0.1)
+    call("POST", "/api/download/pause")
+    wait_job(("paused",), 10)
+    call("POST", "/api/download/resume")
+    j = wait_job()
+    check(j["state"] == "completed" and read("movies", "slow-badrange.mkv") == expected("/library/parts/144/1/slow-badrange.mkv", 2_000_000),
+          "a wrong Content-Range on resume is detected; file restarted and byte-exact")
+    check(mock_stats()["fullgets"].get("/library/parts/144/1/slow-badrange.mkv", 0) >= 2, "it re-requested the whole file")
+
+    print("[name collisions]")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "13"})
+    wait_job()
+    first = "movies/2001.mkv"
+    check(first in tree(), "first copy saved")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "13"})
+    j = wait_job()
+    check(j["state"] == "completed" and j["skipped"] == 1 and "movies/2001 (2).mkv" not in tree(), "same file again: skipped, not duplicated")
+    with open(os.path.join(DL, first), "wb") as f:
+        f.write(b"my own different file")
+    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "13"})
+    j = wait_job()
+    check(j["state"] == "completed" and "movies/2001 (2).mkv" in tree(), "different file with the same name: saved as 'name (2)'")
+    check(read("movies", "2001.mkv") == b"my own different file", "existing file never overwritten")
+    check(read("movies", "2001 (2).mkv") == expected("/library/parts/103/1/2001.mkv", 50_000), "the new copy is byte-exact")
+    os.remove(os.path.join(DL, "movies", "2001.mkv"))
 
     print("[logging toggle]")
     call("POST", "/api/settings", {"logging": True})

@@ -25,6 +25,43 @@ pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 static CLIENTS: [OnceLock<reqwest::Client>; 4] =
     [const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }, const { OnceLock::new() }];
 
+fn same_origin_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        let same = attempt.previous().last().is_some_and(|prev| {
+            let next = attempt.url();
+            prev.scheme() == next.scheme()
+                && prev.host_str() == next.host_str()
+                && prev.port_or_known_default() == next.port_or_known_default()
+        });
+        if same && attempt.previous().len() < 3 {
+            attempt.follow()
+        } else {
+            attempt.stop()
+        }
+    })
+}
+
+/// Upper bound for any JSON document we read from Plex (a library listing is a few MB at most).
+const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
+
+/// Read a response body as JSON without ever buffering more than `MAX_JSON_BYTES`.
+async fn read_json_capped(resp: reqwest::Response) -> Result<Value> {
+    use futures_util::StreamExt;
+    if resp.content_length().is_some_and(|l| l > MAX_JSON_BYTES as u64) {
+        bail!("response from the Plex server is too large");
+    }
+    let mut buf: Vec<u8> = Vec::new();
+    let mut stream = resp.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.context("connection to the Plex server was interrupted")?;
+        if buf.len() + chunk.len() > MAX_JSON_BYTES {
+            bail!("response from the Plex server is too large");
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).context("unexpected response from the Plex server")
+}
+
 /// `streaming == false`: metadata calls with a 60s overall timeout.
 /// `streaming == true`: big downloads, no overall timeout (the caller enforces stall timeouts).
 fn shared_client(accept_invalid_certs: bool, streaming: bool) -> reqwest::Client {
@@ -32,6 +69,10 @@ fn shared_client(accept_invalid_certs: bool, streaming: bool) -> reqwest::Client
     CLIENTS[idx]
         .get_or_init(|| {
             let mut b = reqwest::Client::builder()
+                // Plex does not need redirects. Following one to another host would also forward our
+                // X-Plex-Token header (reqwest only strips Authorization/Cookie), so only same-origin
+                // redirects are followed and anything else is returned as-is (and treated as an error).
+                .redirect(same_origin_redirects())
                 .connect_timeout(Duration::from_secs(30))
                 .user_agent(format!("{PRODUCT}/{VERSION}"))
                 .danger_accept_invalid_certs(accept_invalid_certs);
@@ -244,8 +285,8 @@ impl PlexServer {
             bail!("Settings are not fully configured. Please open Settings before searching.");
         }
         Ok(Self {
-            client: shared_client(s.ssl, false),
-            stream_client: shared_client(s.ssl, true),
+            client: shared_client(s.accept_invalid_certs(), false),
+            stream_client: shared_client(s.accept_invalid_certs(), true),
             base: s.base_url(),
             token: s.server_token.clone(),
         })
@@ -276,7 +317,7 @@ impl PlexServer {
         if !status.is_success() {
             bail!("Plex server returned {status} for {path}");
         }
-        resp.json::<Value>().await.with_context(|| format!("unexpected response from Plex server ({path})"))
+        read_json_capped(resp).await.map_err(|e| anyhow!("bad response from the Plex server ({path}): {e}"))
     }
 
     /// Server name + version, used by the "Test connection" button.
@@ -459,6 +500,9 @@ pub struct Connection {
     pub protocol: String,
     pub address: String,
     pub port: u16,
+    /// `host:port` to connect to. Taken from plex.tv's `uri`, which for HTTPS is a
+    /// `*.plex.direct` name that has a real certificate (so verification can stay on).
+    pub host: String,
     pub local: bool,
     pub relay: bool,
 }
@@ -470,6 +514,17 @@ pub struct ServerResource {
     pub owned: bool,
     pub access_token: String,
     pub connections: Vec<Connection>,
+}
+
+/// `https://1-2-3-4.abcdef.plex.direct:32400` -> `1-2-3-4.abcdef.plex.direct:32400`.
+/// Returns None unless it is a plain scheme://host:port with a safe host name.
+pub fn host_from_uri(uri: &str) -> Option<String> {
+    let rest = uri.strip_prefix("https://").or_else(|| uri.strip_prefix("http://"))?;
+    let hostport = rest.trim_end_matches('/');
+    let ok = !hostport.is_empty()
+        && hostport.contains(':')
+        && hostport.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b':' | b'[' | b']' | b'_'));
+    ok.then(|| hostport.to_string())
 }
 
 impl PlexTv {
@@ -495,15 +550,14 @@ impl PlexTv {
 
     /// Start the "link this app" flow. The user approves at `auth_url` in any browser.
     pub async fn create_pin(&self, client_id: &str) -> Result<Pin> {
-        let v: Value = self
+        let resp = self
             .req(reqwest::Method::POST, "/api/v2/pins?strong=true", client_id, None)
             .send()
             .await
             .context("could not reach plex.tv")?
             .error_for_status()
-            .context("plex.tv refused the sign-in request")?
-            .json()
-            .await?;
+            .context("plex.tv refused the sign-in request")?;
+        let v = read_json_capped(resp).await?;
         let id = v["id"].as_i64().ok_or_else(|| anyhow!("plex.tv returned no PIN id"))?;
         let code = str_of(&v, "code");
         let auth_url = format!(
@@ -522,7 +576,7 @@ impl PlexTv {
         if resp.status() == reqwest::StatusCode::NOT_FOUND {
             bail!("The sign-in code expired. Start again.");
         }
-        let v: Value = resp.error_for_status()?.json().await?;
+        let v = read_json_capped(resp.error_for_status()?).await?;
         Ok(v["authToken"].as_str().filter(|t| !t.is_empty()).map(str::to_string))
     }
 
@@ -536,21 +590,20 @@ impl PlexTv {
         if resp.status() == reqwest::StatusCode::UNAUTHORIZED {
             bail!("plex.tv rejected that token");
         }
-        let v: Value = resp.error_for_status()?.json().await?;
+        let v = read_json_capped(resp.error_for_status()?).await?;
         let name = str_of(&v, "username");
         Ok(if name.is_empty() { str_of(&v, "title") } else { name })
     }
 
     pub async fn servers(&self, client_id: &str, token: &str) -> Result<Vec<ServerResource>> {
-        let v: Value = self
+        let resp = self
             .req(reqwest::Method::GET, "/api/v2/resources?includeHttps=1&includeRelay=1", client_id, Some(token))
             .send()
             .await
             .context("could not reach plex.tv")?
             .error_for_status()
-            .context("plex.tv rejected the token")?
-            .json()
-            .await?;
+            .context("plex.tv rejected the token")?;
+        let v = read_json_capped(resp).await?;
         let mut out = Vec::new();
         for r in v.as_array().cloned().unwrap_or_default() {
             if !str_of(&r, "provides").split(',').any(|p| p.trim() == "server") {
@@ -561,10 +614,20 @@ impl PlexTv {
                 .map(|cs| {
                     cs.iter()
                         .filter_map(|c| {
+                            let address = str_of(c, "address");
+                            let port = c["port"].as_u64().and_then(|p| u16::try_from(p).ok())?;
+                            let host = host_from_uri(&str_of(c, "uri")).unwrap_or_else(|| {
+                                if address.contains(':') && !address.starts_with('[') {
+                                    format!("[{address}]:{port}")
+                                } else {
+                                    format!("{address}:{port}")
+                                }
+                            });
                             Some(Connection {
                                 protocol: str_of(c, "protocol"),
-                                address: str_of(c, "address"),
-                                port: c["port"].as_u64().and_then(|p| u16::try_from(p).ok())?,
+                                address,
+                                port,
+                                host,
                                 local: c["local"].as_bool().unwrap_or(false),
                                 relay: c["relay"].as_bool().unwrap_or(false),
                             })
@@ -628,6 +691,18 @@ mod tests {
         let f = planned(&p, Some(std::path::Path::new("Show/Season 1")));
         assert_eq!(f.rel_path, PathBuf::from("Show/Season 1/S01E01 HD.mkv"));
         assert!(first_part(&json!({"Media": []})).is_none());
+    }
+
+    #[test]
+    fn plex_direct_uri_to_host() {
+        assert_eq!(
+            host_from_uri("https://192-168-1-5.abcdef0123.plex.direct:32400").as_deref(),
+            Some("192-168-1-5.abcdef0123.plex.direct:32400")
+        );
+        assert_eq!(host_from_uri("http://10.0.0.2:32400/").as_deref(), Some("10.0.0.2:32400"));
+        assert_eq!(host_from_uri("ftp://x:1"), None);
+        assert_eq!(host_from_uri("https://evil.com:1@x.com:2/path"), None);
+        assert_eq!(host_from_uri("https://nohostport"), None);
     }
 
     #[test]

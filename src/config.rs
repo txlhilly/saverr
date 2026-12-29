@@ -23,6 +23,26 @@ pub struct AppConfig {
     pub ui_user: Option<String>,
     pub ui_pass: Option<String>,
     pub plex_tv_url: String,
+    pub tuning: Tuning,
+}
+
+/// Download timing. Fixed in production; the test build can shorten it (see `dev-overrides`).
+#[derive(Debug, Clone)]
+pub struct Tuning {
+    /// How long a transfer may stall (no bytes) before it counts as failed.
+    pub stall: std::time::Duration,
+    /// Wait before each automatic retry of a failed transfer (one entry per retry).
+    pub retry_delays: Vec<std::time::Duration>,
+}
+
+impl Default for Tuning {
+    fn default() -> Self {
+        use std::time::Duration;
+        Self {
+            stall: Duration::from_secs(60),
+            retry_delays: vec![Duration::from_secs(2), Duration::from_secs(5), Duration::from_secs(10)],
+        }
+    }
 }
 
 fn env_nonempty(key: &str) -> Option<String> {
@@ -47,6 +67,7 @@ impl AppConfig {
             ui_user,
             ui_pass,
             plex_tv_url: PLEX_TV_URL.to_string(),
+            tuning: Tuning::default(),
         };
 
         // Test-only hooks, compiled in with `--features dev-overrides`. The released binary and the
@@ -72,6 +93,17 @@ impl AppConfig {
             if let Some(u) = env_nonempty("SAVERR_PLEX_TV_URL") {
                 cfg.plex_tv_url = u.trim_end_matches('/').to_string();
             }
+            if let Some(v) = env_nonempty("SAVERR_STALL_SECS") {
+                cfg.tuning.stall = std::time::Duration::from_secs_f64(v.parse().context("SAVERR_STALL_SECS")?);
+            }
+            if let Some(v) = env_nonempty("SAVERR_RETRY_MS") {
+                cfg.tuning.retry_delays = v
+                    .split(',')
+                    .filter(|p| !p.trim().is_empty())
+                    .map(|p| p.trim().parse().map(std::time::Duration::from_millis))
+                    .collect::<Result<_, _>>()
+                    .context("SAVERR_RETRY_MS")?;
+            }
             eprintln!("WARNING: built with dev-overrides; environment overrides are active (testing only)");
         }
 
@@ -91,8 +123,11 @@ pub struct Settings {
     pub user_token: String,
     /// Per-server access token. Used for every request to the server.
     pub server_token: String,
-    /// Use HTTPS to the server and accept its (usually self-signed / IP-mismatched) certificate.
+    /// Connect to the server over HTTPS.
     pub ssl: bool,
+    /// Accept self-signed / mismatched certificates (less secure). `None` = setting written by an older
+    /// version, where "SSL required" also meant "ignore certificate errors"; that is kept until changed.
+    pub allow_insecure: Option<bool>,
     /// Append errors to `saverrLog.txt` in the config directory.
     pub logging: bool,
     /// Stable client identifier sent to plex.tv.
@@ -118,8 +153,46 @@ impl Settings {
         !self.server.is_empty() && !self.server_token.is_empty()
     }
 
+    /// Whether certificate errors are ignored. Only meaningful over HTTPS.
+    pub fn accept_invalid_certs(&self) -> bool {
+        self.ssl && self.allow_insecure.unwrap_or(true)
+    }
+
     pub fn base_url(&self) -> String {
         format!("{}://{}", if self.ssl { "https" } else { "http" }, self.server)
+    }
+}
+
+/// The uid/gid this process runs as (Linux), for error messages.
+fn current_ids() -> Option<(String, String)> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| {
+        status
+            .lines()
+            .find(|l| l.starts_with(name))
+            .and_then(|l| l.split_whitespace().nth(1))
+            .map(str::to_string)
+    };
+    Some((field("Uid:")?, field("Gid:")?))
+}
+
+fn permission_hint(dir: &Path) -> String {
+    match current_ids() {
+        Some((uid, gid)) => format!(
+            "Saverr is running as user {uid}:{gid}, which must be allowed to write to {d}. \
+             Fix the folder you mounted there on the host (for example `sudo chown -R {uid}:{gid} ./config`), \
+             or set PUID and PGID in .env to the owner of that folder.",
+            d = dir.display()
+        ),
+        None => format!("Check that {} is writable by the user Saverr runs as.", dir.display()),
+    }
+}
+
+/// Run small synchronous file I/O without stalling the async workers (matters on slow NAS storage).
+pub fn blocking<T>(f: impl FnOnce() -> T) -> T {
+    match tokio::runtime::Handle::try_current() {
+        Ok(h) if h.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => tokio::task::block_in_place(f),
+        _ => f(),
     }
 }
 
@@ -131,11 +204,32 @@ pub struct SettingsStore {
 
 impl SettingsStore {
     pub fn load(dir: &Path) -> Result<Self> {
-        std::fs::create_dir_all(dir).with_context(|| format!("cannot create config dir {}", dir.display()))?;
+        std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("cannot create {}: {e}. {}", dir.display(), permission_hint(dir)))?;
+        // Fail early, with advice, if we cannot write here (the usual cause of a restart loop).
+        let probe = dir.join(".write-test");
+        std::fs::write(&probe, b"ok")
+            .map_err(|e| anyhow::anyhow!("cannot write to {}: {e}. {}", dir.display(), permission_hint(dir)))?;
+        let _ = std::fs::remove_file(&probe);
+
         let path = dir.join("settings.json");
         let mut settings: Settings = if path.exists() {
             let raw = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-            serde_json::from_slice(&raw).with_context(|| format!("{} is not valid JSON", path.display()))?
+            match serde_json::from_slice(&raw) {
+                Ok(s) => s,
+                Err(e) => {
+                    // Do not refuse to start (and crash-loop) because of a damaged file: keep it for
+                    // inspection and start with empty settings.
+                    let bak = dir.join("settings.json.bak");
+                    let _ = std::fs::rename(&path, &bak);
+                    tracing::warn!(
+                        "{} could not be read ({e}). It was moved to {} and Saverr started with empty settings; \
+                         set up Plex again in Settings.",
+                        path.display(),
+                        bak.display()
+                    );
+                    Settings::default()
+                }
+            }
         } else {
             Settings::default()
         };
@@ -166,6 +260,10 @@ impl SettingsStore {
     }
 
     fn save(&self, s: &Settings) -> Result<()> {
+        blocking(|| self.save_now(s))
+    }
+
+    fn save_now(&self, s: &Settings) -> Result<()> {
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)
             .with_context(|| format!("cannot write {}", tmp.display()))?;
@@ -181,11 +279,14 @@ impl SettingsStore {
 }
 
 /// Error logger. Always goes to the process log (visible via `docker logs`);
-/// also appended to `saverrLog.txt` when "Debug logging" is enabled, like the original.
+/// also appended to `saverrLog.txt` when "Log errors to a file" is enabled.
 pub struct Logger {
     dir: PathBuf,
     settings: std::sync::Arc<SettingsStore>,
 }
+
+/// The log file is rotated to `saverrLog.txt.1` once it passes this size, so it cannot grow forever.
+const MAX_LOG_BYTES: u64 = 1024 * 1024;
 
 impl Logger {
     pub fn new(dir: PathBuf, settings: std::sync::Arc<SettingsStore>) -> Self {
@@ -195,11 +296,19 @@ impl Logger {
     pub fn error(&self, msg: &str) {
         tracing::error!("{msg}");
         if self.settings.get().logging {
-            use std::io::Write;
             let line = format!("{}: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
-            if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(self.dir.join("saverrLog.txt")) {
-                let _ = f.write_all(line.as_bytes());
-            }
+            blocking(|| self.append(&line));
+        }
+    }
+
+    fn append(&self, line: &str) {
+        use std::io::Write;
+        let path = self.dir.join("saverrLog.txt");
+        if std::fs::metadata(&path).map(|m| m.len() > MAX_LOG_BYTES).unwrap_or(false) {
+            let _ = std::fs::rename(&path, self.dir.join("saverrLog.txt.1"));
+        }
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let _ = f.write_all(line.as_bytes());
         }
     }
 }

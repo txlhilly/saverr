@@ -1,9 +1,10 @@
 //! Download manager: the portable replacement for Windows BITS.
 //!
 //! One job at a time (as in the original). Files are fetched sequentially into `<name>.part`
-//! and renamed when complete. Pause drops the connection and keeps the `.part` file; resume
-//! continues with an HTTP `Range` request. Cancel deletes partial files but keeps finished ones,
-//! matching the original's "all non-completed files will be deleted" behaviour.
+//! (with a small `.part.meta` sidecar naming the Plex item and its size) and renamed when complete.
+//! Pause drops the connection and keeps the `.part` file; resume continues with an HTTP `Range`
+//! request. A failed download keeps its `.part` file and is retried automatically; only Cancel
+//! deletes partial files (finished files are always kept).
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -17,13 +18,15 @@ use serde::Serialize;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
-use crate::config::Logger;
+use crate::config::{Logger, Tuning};
 use crate::plex::{check_part_key, Plan, PlexServer, Scope};
 
 /// How long to wait for the server to start sending (original: 30 s).
 const START_TIMEOUT: Duration = Duration::from_secs(30);
-/// How long a transfer may stall before it is declared failed.
-const STALL_TIMEOUT: Duration = Duration::from_secs(60);
+/// Partial files nobody resumed for this long are removed at startup.
+const ORPHAN_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+/// Free space that must remain after the download.
+const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Ctl {
@@ -190,6 +193,22 @@ enum DlError {
     NotFound,
 }
 
+/// A failure worth retrying (network trouble, a 5xx from the server, a short transfer).
+#[derive(Debug)]
+struct Transient(anyhow::Error);
+
+impl std::fmt::Display for Transient {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Transient {}
+
+fn transient(e: anyhow::Error) -> anyhow::Error {
+    anyhow::Error::new(Transient(e))
+}
+
 impl std::fmt::Display for DlError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -203,11 +222,27 @@ impl std::error::Error for DlError {}
 pub struct DownloadManager {
     current: Mutex<Option<Arc<Job>>>,
     logger: Arc<Logger>,
+    tuning: Tuning,
 }
 
 impl DownloadManager {
-    pub fn new(logger: Arc<Logger>) -> Self {
-        Self { current: Mutex::new(None), logger }
+    pub fn new(logger: Arc<Logger>, tuning: Tuning) -> Self {
+        Self { current: Mutex::new(None), logger, tuning }
+    }
+
+    /// Called on shutdown: pause the active transfer so its `.part` file is flushed and resumable.
+    pub async fn shutdown(&self) {
+        let Some(job) = self.current() else { return };
+        if !job.lock().state.is_active() {
+            return;
+        }
+        job.ctl.send_replace(Ctl::Pause);
+        for _ in 0..50 {
+            if job.lock().state != JobState::Transferring {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
     }
 
     fn current(&self) -> Option<Arc<Job>> {
@@ -318,8 +353,16 @@ impl DownloadManager {
         }
 
         let logger = self.logger.clone();
+        let tuning = self.tuning.clone();
         tokio::spawn(async move {
-            run_job(job, scope, server, download_dir, incomplete_dir, plan, rx, logger).await;
+            // Run the job in its own task so a panic marks it failed instead of leaving the UI "busy" forever.
+            let worker = tokio::spawn(run_job(job.clone(), scope, server, download_dir, incomplete_dir, plan, rx, logger.clone(), tuning));
+            if let Err(e) = worker.await {
+                if e.is_panic() {
+                    logger.error("download task panicked");
+                    job.finish(JobState::Failed, "Internal error. See the log for details.".to_string());
+                }
+            }
         });
         Ok(())
     }
@@ -334,6 +377,7 @@ async fn run_job<F>(
     plan: F,
     mut rx: watch::Receiver<Ctl>,
     logger: Arc<Logger>,
+    tuning: Tuning,
 ) where
     F: std::future::Future<Output = Result<Plan>>,
 {
@@ -352,18 +396,28 @@ async fn run_job<F>(
     }
 
     // 2. Build the task list. Multi-file jobs skip files that already exist (as the original did).
-    let root_abs = plan.root.as_ref().map(|r| download_dir.join(r));
     let root_tmp = plan.root.as_ref().map(|r| incomplete_dir.join(r));
     let mut tasks = Vec::new();
     let mut skipped = 0usize;
     for f in &plan.files {
-        let dest = download_dir.join(&f.rel_path);
-        if scope != Scope::Item && dest.exists() {
-            skipped += 1;
-            continue;
+        let size = f.size.filter(|s| *s > 0);
+        let mut dest = download_dir.join(&f.rel_path);
+        if dest.exists() {
+            if scope != Scope::Item {
+                skipped += 1;
+                continue;
+            }
+            // A single file with a name that is already taken: skip if it is the same file,
+            // otherwise keep both ("name (2).ext") instead of overwriting.
+            if size.is_some() && std::fs::metadata(&dest).map(|m| m.len()).ok() == size {
+                skipped += 1;
+                continue;
+            }
+            dest = unique_name(&dest);
         }
-        let temp = part_path(&incomplete_dir.join(&f.rel_path));
-        tasks.push(FileTask { part_key: f.part_key.clone(), dest, temp, size: f.size });
+        let rel = dest.strip_prefix(&download_dir).unwrap_or(&dest).to_path_buf();
+        let temp = part_path(&incomplete_dir.join(rel));
+        tasks.push(FileTask { part_key: f.part_key.clone(), dest, temp, size });
     }
     {
         let mut i = job.lock();
@@ -383,7 +437,11 @@ async fn run_job<F>(
         return;
     }
 
-    // 3. Transfer.
+    // 3. Check there is room, then transfer.
+    if let Err(e) = check_free_space(&tasks, &download_dir, &incomplete_dir).await {
+        job.finish(JobState::Failed, format!("{e}"));
+        return;
+    }
     job.set_state(JobState::Transferring);
     let client = server.streaming_client().clone();
     let mut cancelled = false;
@@ -397,13 +455,15 @@ async fn run_job<F>(
             i.bytes_current = 0;
         }
         current_part = Some(task.temp.clone());
+        let mut failures = 0usize;
         loop {
             if wait_while_paused(&job, &mut rx).await == Ctl::Cancel {
                 cancelled = true;
                 break 'files;
             }
             job.set_state(JobState::Transferring);
-            match download_file(&job, &server, &client, task, &mut rx).await {
+            let progress_before = job.lock().bytes_current;
+            match download_file(&job, &server, &client, task, &mut rx, tuning.stall).await {
                 Ok(FileOutcome::Done) => break,
                 Ok(FileOutcome::Paused) => {
                     job.set_state(JobState::Paused);
@@ -412,6 +472,28 @@ async fn run_job<F>(
                 Ok(FileOutcome::Cancelled) => {
                     cancelled = true;
                     break 'files;
+                }
+                Err(e) if e.downcast_ref::<Transient>().is_some() => {
+                    // Progress in this attempt means the connection was fine for a while: start counting again.
+                    if job.lock().bytes_current > progress_before {
+                        failures = 0;
+                    }
+                    let Some(delay) = tuning.retry_delays.get(failures).copied() else {
+                        failure = Some(e);
+                        break 'files;
+                    };
+                    failures += 1;
+                    logger.error(&format!("download interrupted (retry {failures} of {}): {e}", tuning.retry_delays.len()));
+                    job.lock().message = format!(
+                        "Connection problem, retrying in {}s (attempt {} of {})",
+                        delay.as_secs().max(1),
+                        failures,
+                        tuning.retry_delays.len()
+                    );
+                    if sleep_or_cancel(&mut rx, delay).await {
+                        cancelled = true;
+                        break 'files;
+                    }
                 }
                 Err(e) => {
                     failure = Some(e);
@@ -422,14 +504,15 @@ async fn run_job<F>(
         current_part = None;
     }
 
-    // 4. Wrap up.
-    if cancelled || failure.is_some() {
+    // 4. Wrap up. Only Cancel (or a file that does not exist) deletes the partial file; a failure keeps it
+    // so the next attempt can resume.
+    if cancelled {
         if let Some(p) = &current_part {
-            let _ = tokio::fs::remove_file(p).await;
+            discard_part(p).await;
         }
     }
-    for root in [&root_abs, &root_tmp].into_iter().flatten() {
-        remove_empty_dirs(root);
+    if let Some(root) = root_tmp {
+        let _ = tokio::task::spawn_blocking(move || remove_empty_dirs(&root)).await;
     }
 
     if cancelled {
@@ -437,12 +520,192 @@ async fn run_job<F>(
     } else if let Some(e) = failure {
         let msg = if e.downcast_ref::<DlError>().is_some() { format!("{e}") } else { format!("{e:#}") };
         logger.error(&format!("download failed: {e:#}"));
+        let kept = current_part.as_ref().is_some_and(|p| p.exists());
+        let msg = if kept { format!("{msg}. The partial file was kept; start the download again to resume.") } else { msg };
         job.finish(JobState::Failed, msg);
     } else {
         let bytes = job.lock().bytes_finished;
         tracing::info!("download completed: {} ({} files, {})", plan.title, tasks.len(), crate::util::byte_size(bytes));
         job.finish(JobState::Completed, String::new());
     }
+}
+
+/// Sleep, but return true right away if the job is cancelled meanwhile.
+async fn sleep_or_cancel(rx: &mut watch::Receiver<Ctl>, d: Duration) -> bool {
+    let sleep = tokio::time::sleep(d);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            _ = &mut sleep => return false,
+            changed = rx.changed() => {
+                if changed.is_err() || *rx.borrow_and_update() == Ctl::Cancel {
+                    return true;
+                }
+            }
+        }
+    }
+}
+
+/// `name.ext` -> `name (2).ext`, `name (3).ext`, ... (first one that does not exist).
+fn unique_name(dest: &Path) -> PathBuf {
+    let stem = dest.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let ext = dest.extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    for n in 2..1000 {
+        let candidate = dest.with_file_name(format!("{stem} ({n}){ext}"));
+        if !candidate.exists() {
+            return candidate;
+        }
+    }
+    dest.to_path_buf()
+}
+
+fn meta_path(part: &Path) -> PathBuf {
+    let mut s = part.as_os_str().to_owned();
+    s.push(".meta");
+    PathBuf::from(s)
+}
+
+async fn discard_part(part: &Path) {
+    let _ = tokio::fs::remove_file(part).await;
+    let _ = tokio::fs::remove_file(meta_path(part)).await;
+}
+
+/// A `.part` file may only be resumed if it belongs to the same Plex item and size.
+async fn part_matches(part: &Path, key: &str, size: Option<u64>) -> bool {
+    let Ok(raw) = tokio::fs::read(meta_path(part)).await else { return false };
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(&raw) else { return false };
+    v["key"].as_str() == Some(key) && v["size"].as_u64() == size
+}
+
+async fn write_meta(part: &Path, key: &str, size: Option<u64>) -> Result<()> {
+    let body = serde_json::json!({ "key": key, "size": size }).to_string();
+    tokio::fs::write(meta_path(part), body).await.with_context(|| format!("cannot write {}", part.display()))
+}
+
+/// `Content-Range: bytes START-END/TOTAL` -> (START, TOTAL if known)
+fn parse_content_range(v: &str) -> Option<(u64, Option<u64>)> {
+    let rest = v.trim().strip_prefix("bytes")?.trim_start();
+    let (range, total) = rest.split_once('/')?;
+    let (start, _end) = range.split_once('-')?;
+    Some((start.trim().parse().ok()?, total.trim().parse().ok()))
+}
+
+/// Free bytes on the filesystem holding `path` (None where it cannot be determined).
+#[cfg(unix)]
+fn free_space(path: &Path) -> Option<u64> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = std::ffi::CString::new(path.as_os_str().as_bytes()).ok()?;
+    let mut st: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: `c` is a valid NUL-terminated path and `st` is a properly sized, writable statvfs.
+    let rc = unsafe { libc::statvfs(c.as_ptr(), &mut st) };
+    if rc != 0 {
+        return None;
+    }
+    Some((st.f_bavail as u64).saturating_mul(st.f_frsize as u64))
+}
+
+#[cfg(not(unix))]
+fn free_space(_path: &Path) -> Option<u64> {
+    None
+}
+
+#[cfg(unix)]
+fn same_device(a: &Path, b: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(a), std::fs::metadata(b)) {
+        (Ok(x), Ok(y)) => x.dev() == y.dev(),
+        _ => true,
+    }
+}
+
+#[cfg(not(unix))]
+fn same_device(_a: &Path, _b: &Path) -> bool {
+    true
+}
+
+/// Fail early, with a clear message, instead of filling the disk half-way through a large download.
+async fn check_free_space(tasks: &[FileTask], download_dir: &Path, incomplete_dir: &Path) -> Result<()> {
+    let mut needed = 0u64;
+    let mut largest = 0u64;
+    for t in tasks {
+        let have = tokio::fs::metadata(&t.temp).await.map(|m| m.len()).unwrap_or(0);
+        if let Some(sz) = t.size {
+            needed += sz.saturating_sub(have);
+            largest = largest.max(sz);
+        }
+    }
+    let _ = tokio::fs::create_dir_all(incomplete_dir).await;
+    let (inc, fin) = (incomplete_dir.to_path_buf(), download_dir.to_path_buf());
+    let report = tokio::task::spawn_blocking(move || {
+        let mut problems = Vec::new();
+        if let Some(free) = free_space(&inc) {
+            if free < needed.saturating_add(SPACE_MARGIN) {
+                problems.push((free, needed, "download"));
+            }
+        }
+        // On a separate volume the finished file is copied over, so that volume needs room for it too.
+        if !same_device(&inc, &fin) {
+            if let Some(free) = free_space(&fin) {
+                if free < largest.saturating_add(SPACE_MARGIN) {
+                    problems.push((free, largest, "destination"));
+                }
+            }
+        }
+        problems
+    })
+    .await
+    .unwrap_or_default();
+    if let Some((free, need, which)) = report.first() {
+        bail!(
+            "Not enough free space on the {which} disk: {} needed, {} free",
+            crate::util::byte_size(*need),
+            crate::util::byte_size(*free)
+        );
+    }
+    Ok(())
+}
+
+/// Remove abandoned partial files (older than a week) from the incomplete folder. Called at startup.
+pub fn cleanup_incomplete(dir: &Path) -> usize {
+    cleanup_incomplete_older_than(dir, ORPHAN_MAX_AGE)
+}
+
+fn cleanup_incomplete_older_than(dir: &Path, max_age: Duration) -> usize {
+    fn walk(dir: &Path, max_age: Duration, removed: &mut usize) {
+        let Ok(rd) = std::fs::read_dir(dir) else { return };
+        for entry in rd.flatten() {
+            let p = entry.path();
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_dir() {
+                walk(&p, max_age, removed);
+                continue;
+            }
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            if !(name.ends_with(".part") || name.ends_with(".part.meta")) {
+                continue; // never touch files we did not create
+            }
+            let old = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age >= max_age);
+            if old && std::fs::remove_file(&p).is_ok() {
+                *removed += 1;
+            }
+        }
+    }
+    let mut removed = 0;
+    walk(dir, max_age, &mut removed);
+    // Remove the now-empty sub-folders, but keep the incomplete folder itself.
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for entry in rd.flatten() {
+            if entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                remove_empty_dirs(&entry.path());
+            }
+        }
+    }
+    removed
 }
 
 async fn wait_while_paused(job: &Arc<Job>, rx: &mut watch::Receiver<Ctl>) -> Ctl {
@@ -472,6 +735,7 @@ async fn download_file(
     client: &reqwest::Client,
     task: &FileTask,
     rx: &mut watch::Receiver<Ctl>,
+    stall: Duration,
 ) -> Result<FileOutcome> {
     check_part_key(&task.part_key)?;
     if let Some(parent) = task.temp.parent() {
@@ -482,38 +746,69 @@ async fn download_file(
     let part = task.temp.clone();
     let url = format!("{}?download=1", server.url(&task.part_key));
 
+    // Only resume a partial file that belongs to this exact item and size; anything else starts over.
     let mut resume_from = tokio::fs::metadata(&part).await.map(|m| m.len()).unwrap_or(0);
+    if resume_from > 0 && !part_matches(&part, &task.part_key, task.size).await {
+        discard_part(&part).await;
+        resume_from = 0;
+    }
 
-    // Request (with Range when resuming). 416 means our partial file does not fit the server's copy.
+    // Request (with Range when resuming). A partial file the server cannot continue is discarded.
     let resp = loop {
         let mut req = client.get(&url).header("X-Plex-Token", server.token());
         if resume_from > 0 {
             req = req.header(RANGE, format!("bytes={resume_from}-"));
         }
         let r = match tokio::time::timeout(START_TIMEOUT, req.send()).await {
-            Err(_) => bail!("Timed out: the server did not start the download within {} seconds", START_TIMEOUT.as_secs()),
-            Ok(r) => r.context("could not connect to the Plex server")?,
+            Err(_) => {
+                return Err(transient(anyhow!(
+                    "Timed out: the server did not start the download within {} seconds",
+                    START_TIMEOUT.as_secs()
+                )))
+            }
+            Ok(r) => r.context("could not connect to the Plex server").map_err(transient)?,
         };
         if r.status() == StatusCode::RANGE_NOT_SATISFIABLE && resume_from > 0 {
             if task.size == Some(resume_from) {
                 // The partial file is already the whole file.
                 move_into_place(job, &part, &task.dest).await?;
+                let _ = tokio::fs::remove_file(meta_path(&part)).await;
                 finish_file(job, resume_from);
                 return Ok(FileOutcome::Done);
             }
-            let _ = tokio::fs::remove_file(&part).await;
+            discard_part(&part).await;
             resume_from = 0;
             continue;
+        }
+        if r.status() == StatusCode::PARTIAL_CONTENT && resume_from > 0 {
+            // The server must continue exactly where we stopped, for the same file size.
+            let ok = r
+                .headers()
+                .get(reqwest::header::CONTENT_RANGE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(parse_content_range)
+                .is_some_and(|(start, total)| start == resume_from && (total.is_none() || task.size.is_none() || total == task.size));
+            if !ok {
+                discard_part(&part).await;
+                resume_from = 0;
+                continue;
+            }
         }
         break r;
     };
 
     let status = resp.status();
     if status == StatusCode::NOT_FOUND {
+        discard_part(&part).await;
         return Err(DlError::NotFound.into());
     }
     if !status.is_success() {
-        bail!("Plex server returned {status}");
+        let e = anyhow!("Plex server returned {status}");
+        return Err(if status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS || status == StatusCode::REQUEST_TIMEOUT {
+            transient(e)
+        } else {
+            e
+        });
     }
 
     // 206 = server honoured the Range. 200 = it sent the whole file, so start over.
@@ -532,11 +827,17 @@ async fn download_file(
         opts.append(true);
     } else {
         opts.truncate(true);
+        // Record what this partial file is, so a later resume can be trusted.
+        write_meta(&part, &task.part_key, task.size).await?;
     }
     let mut file = opts.open(&part).await.with_context(|| format!("cannot write {}", part.display()))?;
 
     let mut written = start_offset;
-    job.lock().bytes_current = written;
+    {
+        let mut i = job.lock();
+        i.bytes_current = written;
+        i.message.clear(); // a retry message, if any, is over
+    }
     let mut stream = resp.bytes_stream();
 
     loop {
@@ -548,20 +849,27 @@ async fn download_file(
                     Ctl::Run => {}
                     Ctl::Pause => {
                         file.flush().await?;
+                        file.sync_all().await.ok();
                         return Ok(FileOutcome::Paused);
                     }
                     Ctl::Cancel => {
                         drop(file);
-                        let _ = tokio::fs::remove_file(&part).await;
+                        discard_part(&part).await;
                         return Ok(FileOutcome::Cancelled);
                     }
                 }
             }
-            chunk = tokio::time::timeout(STALL_TIMEOUT, stream.next()) => {
+            chunk = tokio::time::timeout(stall, stream.next()) => {
                 match chunk {
-                    Err(_) => bail!("Timed out: no data received for {} seconds", STALL_TIMEOUT.as_secs()),
+                    Err(_) => {
+                        file.flush().await.ok();
+                        return Err(transient(anyhow!("Timed out: no data received for {} seconds", stall.as_secs())));
+                    }
                     Ok(None) => break,
-                    Ok(Some(Err(e))) => return Err(anyhow!(e).context("connection lost during download")),
+                    Ok(Some(Err(e))) => {
+                        file.flush().await.ok();
+                        return Err(transient(anyhow!(e).context("connection lost during download")));
+                    }
                     Ok(Some(Ok(bytes))) => {
                         file.write_all(&bytes).await.with_context(|| format!("cannot write {}", part.display()))?;
                         written += bytes.len() as u64;
@@ -573,13 +881,25 @@ async fn download_file(
     }
 
     file.flush().await?;
+    file.sync_all().await.with_context(|| format!("cannot write {}", part.display()))?;
     drop(file);
+    // Verify before the file gets its real name.
     if let Some(t) = file_total {
         if written != t {
-            bail!("Download ended early ({written} of {t} bytes)");
+            return Err(transient(anyhow!("Download ended early ({written} of {t} bytes)")));
+        }
+    }
+    if let Some(expected) = task.size {
+        if written != expected {
+            if written > expected || file_total == Some(written) {
+                // Too big, or the server says this is the whole file: resuming cannot fix it.
+                discard_part(&part).await;
+            }
+            return Err(transient(anyhow!("Downloaded size ({written} bytes) does not match the expected size ({expected} bytes)")));
         }
     }
     move_into_place(job, &part, &task.dest).await?;
+    let _ = tokio::fs::remove_file(meta_path(&part)).await;
     finish_file(job, written);
     Ok(FileOutcome::Done)
 }
@@ -606,7 +926,11 @@ async fn relocate(job: &Arc<Job>, from: &Path, to: &Path) -> Result<bool> {
     job.lock().moving = true;
     let tmp = part_path(to);
     let result = async {
-        tokio::fs::copy(from, &tmp).await.context("copy to the final folder failed")?;
+        let expected = tokio::fs::metadata(from).await.map(|m| m.len()).ok();
+        let copied = tokio::fs::copy(from, &tmp).await.context("copy to the final folder failed")?;
+        if expected.is_some_and(|e| e != copied) {
+            bail!("copy to the final folder was incomplete");
+        }
         tokio::fs::rename(&tmp, to).await.context("cannot move finished file into place")?;
         let _ = tokio::fs::remove_file(from).await;
         Ok::<(), anyhow::Error>(())
@@ -715,6 +1039,70 @@ mod tests {
         assert!(!part_path(&to).exists(), "no temp file left behind");
         let _ = std::fs::remove_dir_all(&from_dir);
         let _ = std::fs::remove_dir_all(&to_dir);
+    }
+
+    #[test]
+    fn content_range_parsing() {
+        assert_eq!(parse_content_range("bytes 100-999/1000"), Some((100, Some(1000))));
+        assert_eq!(parse_content_range("bytes 0-0/*"), Some((0, None)));
+        assert_eq!(parse_content_range("bytes */1000"), None);
+        assert_eq!(parse_content_range("items 1-2/3"), None);
+        assert_eq!(parse_content_range(""), None);
+    }
+
+    #[test]
+    fn unique_names_do_not_overwrite() {
+        let base = std::env::temp_dir().join(format!("saverr-uq-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let a = base.join("Show - S01E01.mkv");
+        std::fs::write(&a, b"x").unwrap();
+        let b = unique_name(&a);
+        assert_eq!(b.file_name().unwrap(), "Show - S01E01 (2).mkv");
+        std::fs::write(&b, b"x").unwrap();
+        assert_eq!(unique_name(&a).file_name().unwrap(), "Show - S01E01 (3).mkv");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn partial_files_only_resume_for_the_same_item() {
+        let base = std::env::temp_dir().join(format!("saverr-meta-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let part = base.join("a.mkv.part");
+        std::fs::write(&part, b"abc").unwrap();
+        assert!(!part_matches(&part, "/library/parts/1/1/a.mkv", Some(10)).await, "no sidecar -> not trusted");
+        write_meta(&part, "/library/parts/1/1/a.mkv", Some(10)).await.unwrap();
+        assert!(part_matches(&part, "/library/parts/1/1/a.mkv", Some(10)).await);
+        assert!(!part_matches(&part, "/library/parts/2/1/a.mkv", Some(10)).await, "different item");
+        assert!(!part_matches(&part, "/library/parts/1/1/a.mkv", Some(11)).await, "different size");
+        discard_part(&part).await;
+        assert!(!part.exists() && !meta_path(&part).exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn orphan_cleanup_only_touches_old_part_files() {
+        let base = std::env::temp_dir().join(format!("saverr-orph-{}", uuid::Uuid::new_v4()));
+        let sub = base.join("tv-shows/Show");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("e1.mkv.part"), b"x").unwrap();
+        std::fs::write(sub.join("e1.mkv.part.meta"), b"{}").unwrap();
+        std::fs::write(sub.join("notes.txt"), b"keep me").unwrap();
+        // Nothing is old enough yet.
+        assert_eq!(cleanup_incomplete_older_than(&base, Duration::from_secs(3600)), 0);
+        assert!(sub.join("e1.mkv.part").exists());
+        // With a zero age limit the Saverr files go; other files stay.
+        assert_eq!(cleanup_incomplete_older_than(&base, Duration::ZERO), 2);
+        assert!(!sub.join("e1.mkv.part").exists());
+        assert!(sub.join("notes.txt").exists());
+        assert!(base.exists(), "the incomplete folder itself is kept");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn free_space_reports_something() {
+        assert!(free_space(&std::env::temp_dir()).is_some_and(|n| n > 0));
+        assert!(free_space(Path::new("/definitely/not/here")).is_none());
     }
 
     #[test]
