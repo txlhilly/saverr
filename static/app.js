@@ -266,6 +266,7 @@ async function startDownload() {
   dlTitle.textContent = 'Preparing download';
   $('dl-progress').className = 'dl-progress';
   $('dl-progress').textContent = 'Creating missing folders and checking write permissions…';
+  $('btn-recover').hidden = $('btn-dismiss').hidden = true;
   $('bar').hidden = $('btn-pause').hidden = $('btn-cancel').hidden = true;
   $('btn-download').disabled = true;
   try {
@@ -307,6 +308,22 @@ function renderJob(j) {
   const pause = $('btn-pause');
   const cancel = $('btn-cancel');
 
+  $('btn-recover').hidden = $('btn-dismiss').hidden = !j.recovery;
+  if (j.recovery) {
+    const { title: name, file, size, state } = j.recovery;
+    const label = name && name !== file ? name + ' — ' + file : file;
+    panel.hidden = false;
+    title.className = 'dl-title';
+    title.textContent = (state === 'paused' ? 'Paused' : 'Incomplete') + ' download: ' + label;
+    prog.className = 'dl-progress';
+    const reason = j.message || (state === 'interrupted' ? 'Saverr stopped before this download finished.' :
+      state === 'failed' ? 'The last download failed.' : 'This download was paused.');
+    prog.textContent = reason + (size ? ' File size: ' + byteSize(size) + '.' : '') +
+      ' Resume this download? Dismissing keeps any partial file.';
+    bar.hidden = pause.hidden = cancel.hidden = true;
+    refreshDownloadButton();
+    return;
+  }
   if (j.state === 'idle') { panel.hidden = true; refreshDownloadButton(); return; }
   panel.hidden = false;
   title.className = 'dl-title';
@@ -382,10 +399,24 @@ function renderJob(j) {
 
 // Like the desktop app, finished/failed messages disappear once you pick something else.
 function hideFinishedJob() {
-  if (S.job && !S.job.active && S.job.state !== 'idle') {
+  if (S.job && !S.job.recovery && !S.job.active && S.job.state !== 'idle') {
     $('dl').hidden = true;
     S.job = { active: false, state: 'idle' };
   }
+}
+
+async function recoverDownload(dismiss) {
+  const pending = S.job?.recovery;
+  if (!pending) return;
+  $('btn-recover').disabled = $('btn-dismiss').disabled = true;
+  try {
+    await api('/download/recover', { method: 'POST', body: { ticket: pending.ticket, dismiss } });
+    if (dismiss) {
+      S.job = { active: false, state: 'idle' };
+      renderJob(S.job);
+    } else startPolling();
+  } catch (e) { $('dl-progress').textContent = e.message; }
+  finally { $('btn-recover').disabled = $('btn-dismiss').disabled = false; }
 }
 
 async function togglePause() {
@@ -475,6 +506,7 @@ async function copyReport() {
 async function loadSettings() {
   const s = await api('/settings');
   savedLocal = s.local_bypass;
+  $('credential-source').textContent = s.credential_source || 'Unknown';
   resetLocalAccess();
   $('opt-local').disabled = false;
   S.configured = s.configured;
@@ -491,6 +523,7 @@ async function loadSettings() {
   $('opt-insecure').checked = s.allow_insecure;
   $('opt-insecure-row').hidden = !s.ssl;
   $('opt-log').checked = s.logging;
+  $('opt-resume').checked = !!s.auto_resume;
   $('settings-version').textContent = `Ver. ${s.version}`;
   status($('link-status'), s.has_user_token ? 'Plex account linked' : 'Not linked', s.has_user_token ? 'ok' : '');
   return s;
@@ -652,6 +685,8 @@ async function startWorkspace() {
   $('btn-download').addEventListener('click', startDownload);
   $('btn-pause').addEventListener('click', togglePause);
   $('btn-cancel').addEventListener('click', cancelDownload);
+  $('btn-recover').addEventListener('click', () => recoverDownload(false));
+  $('btn-dismiss').addEventListener('click', () => recoverDownload(true));
   $('thumb').addEventListener('error', () => { $('thumb').src = '/img/loading.png'; });
 
   $('btn-settings').addEventListener('click', openSettings);
@@ -668,6 +703,13 @@ async function startWorkspace() {
   });
   $('opt-insecure').addEventListener('change', (e) => saveOption({ allow_insecure: e.target.checked }));
   $('opt-log').addEventListener('change', (e) => saveOption({ logging: e.target.checked }));
+  $('opt-resume').addEventListener('change', async (e) => {
+    const box = e.target;
+    box.disabled = true;
+    try { await api('/settings', { method: 'POST', body: { auto_resume: box.checked } }); }
+    catch (error) { box.checked = !box.checked; status($('test-status'), error.message, 'bad'); }
+    finally { box.disabled = false; }
+  });
   $('settings').addEventListener('close', onSettingsClosed);
 
   try {
@@ -682,7 +724,7 @@ async function startWorkspace() {
   try {
     const j = await api('/download/status');
     S.job = j;
-    if (j.state !== 'idle') { renderJob(j); if (j.active) startPolling(); }
+    if (j.state !== 'idle' || j.recovery) { renderJob(j); if (j.active) startPolling(); }
   } catch (_) { /* ignore */ }
 }
 

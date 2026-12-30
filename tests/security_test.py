@@ -1,9 +1,5 @@
 #!/usr/bin/env python3
-"""Open-mode (no login) security checks plus the shutdown/resume lifecycle.
-
-Starts its own mock Plex and a saverr binary WITHOUT SAVERR_USER, then checks the protections that
-replace the login: Host allow-list (DNS rebinding), CSRF header + Origin, corrupt settings recovery,
-and that a SIGTERM during a download leaves a resumable partial file.
+"""Authentication, request protection and download recovery with a mock Plex server.
 
     cargo build --release --features dev-overrides
     python3 tests/security_test.py target/release/saverr
@@ -188,6 +184,8 @@ def main():
     check(b"srvtoken" not in json.dumps(req("GET", "/api/settings")[1]).encode(), "token never returned to the browser")
 
     print("[shutdown mid-download keeps a resumable partial]")
+    check(req("GET", "/api/settings")[1]["auto_resume"] is False, "automatic resume is opt-in")
+    check(post("/api/settings", {"logging": True})[0] == 200, "enable shutdown logging")
     post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
     for _ in range(80):
         _, j, _ = req("GET", "/api/download/status")
@@ -202,6 +200,8 @@ def main():
     except Exception:
         exited = False
     check(exited and time.time() - t0 < 10, f"SIGTERM stops the app promptly ({time.time() - t0:.1f}s)")
+    with open(os.path.join(CFG, "saverrLog.txt")) as f:
+        check("download failed: Saverr stopped during a download" in f.read(), "normal stop logged")
     part = os.path.join(DL, "incomplete", "movies", "slow-movie.mkv.part")
     check(os.path.exists(part) and os.path.exists(part + ".meta"), "partial file and sidecar left in incomplete/")
     size_at_stop = os.path.getsize(part)
@@ -211,7 +211,17 @@ def main():
     app = start_app()
     check(not req("GET", "/api/auth/session")[1]["setup"], "saved account survives restart")
     check(post("/api/auth/login", credentials)[0] == 200, "saved password works after restart")
-    post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+    status = req("GET", "/api/download/status")[1]
+    pending = status["recovery"]
+    check(not status["active"] and pending["file"] == "slow-movie.mkv" and pending["state"] == "interrupted",
+          "restart offers the interrupted movie without downloading")
+    recover = "/api/download/recover"
+    choice = {"ticket": pending["ticket"], "dismiss": False}
+    check(post(recover, dict(choice, ticket="stale"))[0] == 409, "stale recovery request rejected")
+    check(post("/api/settings", {"movie_path": "changed"})[0] == 200, "change destination")
+    check(post(recover, choice)[0] == 400, "changed destination prevents replay")
+    check(post("/api/settings", {"movie_path": ""})[0] == 200, "restore destination")
+    check(post(recover, choice)[0] == 200, "resume using the recovery prompt")
     j = wait_job()
     check(j["state"] == "completed", f"download after restart completes ({j['state']} {j['message']})")
     with open(os.path.join(DL, "movies", "slow-movie.mkv"), "rb") as f:
@@ -224,6 +234,49 @@ def main():
     check(timing["resumed_at"] == size_at_stop and timing["finalize_ms"] >= timing["sync_ms"],
           "diagnostics show the resumed offset and final sync time")
     check(not timing["copied"], "same-volume transfer reported without a copy")
+    check("recovery" not in j and not os.path.exists(os.path.join(CFG, "download.json")),
+          "successful download clears recovery")
+
+    print("[automatic recovery after a forced stop]")
+    os.remove(os.path.join(DL, "movies", "slow-movie.mkv"))
+    check(post("/api/settings", {"auto_resume": True})[0] == 200, "enable automatic resume")
+    check(post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})[0] == 200,
+          "start another transfer")
+    for _ in range(100):
+        if os.path.exists(part) and os.path.getsize(part) > 60000:
+            break
+        time.sleep(0.05)
+    app.kill()
+    app.wait(15)
+    offset = os.path.getsize(part)
+    check(0 < offset < 2000000, "force kill leaves a partial")
+    app = start_app()
+    j = wait_job()
+    check(j["state"] == "completed" and j["timing"]["resumed_at"] == offset,
+          "automatic restart continues at the actual saved offset")
+    with open(os.path.join(DL, "movies", "slow-movie.mkv"), "rb") as f:
+        check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000), "automatic recovery byte-exact")
+    with open(os.path.join(CFG, "saverrLog.txt")) as f:
+        check(f.read().count("download failed: Saverr stopped unexpectedly") == 1, "forced stop logged on startup")
+
+    print("[direct environment credentials override the UI account]")
+    app.terminate()
+    app.wait(15)
+    app = start_app(SAVERR_USER="environment", SAVERR_PASSWORD="replacement password")
+    check(req("GET", "/api/status")[0] == 401, "direct override ignores UI bypass")
+    check(post("/api/auth/login", credentials)[0] == 401, "UI account suspended")
+    code, _, hdr = post("/api/auth/login", {"username": "environment", "password": "replacement password"})
+    check(code == 200, "environment credentials accepted")
+    direct = {"Cookie": hdr["Set-Cookie"].split(";")[0]}
+    check(req("GET", "/api/settings", headers=direct)[1]["credential_source"] == "Docker credentials",
+          "active account source visible")
+    check(post(route, change, headers=direct)[0] == 403, "UI password cannot change Docker bypass")
+    app.terminate()
+    app.wait(15)
+    app = start_app(SAVERR_USER="", SAVERR_PASSWORD="")
+    check(req("GET", "/api/settings")[1]["credential_source"] == "Saved Saverr account",
+          "blank overrides restore saved account and bypass")
+    check(post("/api/auth/login", credentials)[0] == 200, "saved credentials still work after removing override")
 
     print("[mounted credentials]")
     app.terminate()

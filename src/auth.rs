@@ -110,6 +110,12 @@ impl Auth {
 
     pub fn configured(&self) -> bool { self.account.get().is_some() }
 
+    pub fn source(&self) -> &'static str {
+        if self.external { "Docker credentials" }
+        else if self.configured() { "Saved Saverr account" }
+        else { "Setup required" }
+    }
+
     pub fn mode(&self) -> &'static str {
         match self.account.get() {
             None => "setup required",

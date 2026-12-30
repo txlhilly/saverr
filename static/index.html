@@ -93,6 +93,8 @@
     <div id="dl-progress" class="dl-progress"></div>
     <progress id="bar" max="100" value="0" hidden></progress>
     <div class="row end">
+      <button id="btn-dismiss" type="button" hidden>Dismiss</button>
+      <button id="btn-recover" type="button" class="primary" hidden>Resume download</button>
       <button id="btn-pause" type="button" class="primary" hidden>Pause</button>
       <button id="btn-cancel" type="button" class="primary" hidden>Cancel</button>
     </div>
@@ -165,6 +167,8 @@
     <label class="check"><input id="opt-ssl" type="checkbox"> Use HTTPS to connect to the Plex server</label>
     <label id="opt-insecure-row" class="check" hidden><input id="opt-insecure" type="checkbox"> Allow self-signed certificates (less secure)</label>
     <label class="check"><input id="opt-log" type="checkbox"> Log errors to a file (saverrLog.txt in the config folder)</label>
+    <label class="check"><input id="opt-resume" type="checkbox"> Resume failed downloads automatically</label>
+    <p class="note">Resume the last interrupted download when Saverr starts. After connection retries run out, try once more after 30 seconds. Paused downloads wait for you.</p>
 
     <div class="row">
       <button id="btn-test" type="button" class="primary">Test connection</button>
@@ -173,6 +177,7 @@
 
     <details id="local-access">
       <summary>Local network access</summary>
+      <p class="note">Active credentials: <strong id="credential-source"></strong></p>
       <label class="check"><input id="opt-local" type="checkbox" disabled> Skip sign-in on my local network</label>
       <p class="note">When enabled, local devices can browse Plex, change settings and download files. Leave this off if you use a proxy.</p>
       <div id="local-confirm" hidden>

@@ -429,6 +429,12 @@ def main():
     check(sorted(kept) == ["incomplete/movies/stall.mkv.part", "incomplete/movies/stall.mkv.part.meta"], f"partial + sidecar kept after failure: {kept}")
     psize = os.path.getsize(os.path.join(DL, "incomplete", "movies", "stall.mkv.part"))
     check(10000 <= psize < 100_000, f"partial holds the bytes received so far ({psize})")
+    check(j["recovery"]["state"] == "failed", "failed partial offers recovery")
+    choice = {"ticket": j["recovery"]["ticket"], "dismiss": True}
+    check(call("POST", "/api/download/recover", choice)[0] == 200, "dismiss failed transfer prompt")
+    check("recovery" not in call("GET", "/api/download/status")[1], "dismissed prompt stays hidden")
+    check(os.path.getsize(os.path.join(DL, "incomplete", "movies", "stall.mkv.part")) == psize,
+          "dismissal preserves partial file")
     urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__control?stall_off=1")
     call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "43"})
     j = wait_job()

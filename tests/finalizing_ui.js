@@ -33,4 +33,12 @@ context.renderJob({ ...job, state: 'transferring', kind: 'season' });
 assert.ok(!elements['btn-pause'].hidden && !elements['btn-cancel'].hidden);
 context.renderJob({ ...job, state: 'completed', elapsed_secs: 252 });
 assert.match(elements['dl-title'].textContent, /4 minutes, 12 seconds/);
-console.log('Finalization UI checks passed');
+context.renderJob({ state: 'idle', recovery: {
+  title: 'Example', file: 'episode.mkv', state: 'interrupted', size: 1000,
+} });
+assert.match(elements['dl-title'].textContent, /Incomplete download: Example — episode.mkv/);
+assert.match(elements['dl-progress'].textContent, /Resume this download/);
+assert.ok(!elements['btn-recover'].hidden && !elements['btn-dismiss'].hidden);
+context.renderJob(job);
+assert.ok(elements['btn-recover'].hidden && elements['btn-dismiss'].hidden);
+console.log('Finalization and recovery UI checks passed');

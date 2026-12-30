@@ -149,6 +149,7 @@ pub struct Settings {
     pub allow_insecure: Option<bool>,
     /// Append errors to `saverrLog.txt` in the config directory.
     pub logging: bool,
+    pub auto_resume: bool,
     /// Stable client identifier sent to plex.tv.
     pub client_id: String,
     /// Final (completed) folder per media type, relative to the download root.

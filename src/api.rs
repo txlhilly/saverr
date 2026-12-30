@@ -14,7 +14,8 @@ use serde_json::{json, Value};
 
 use crate::config::{AppConfig, Logger, SettingsStore};
 use crate::download::DownloadManager;
-use crate::plex::{MediaType, PlexServer, PlexTv, Scope, VERSION};
+use crate::recovery::{DownloadRequest, Pending, State as RecoveryState};
+use crate::plex::{MediaType, PlexServer, PlexTv, VERSION};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -90,6 +91,7 @@ pub fn router(state: AppState) -> Router {
         .route("/download/status", get(download_status))
         .route("/download/pause", post(download_pause))
         .route("/download/resume", post(download_resume))
+        .route("/download/recover", post(recover_download))
         .route("/download/cancel", post(download_cancel))
         .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::require_access))
         .route("/auth/session", get(crate::auth::session))
@@ -130,6 +132,8 @@ fn settings_json(st: &AppState) -> Value {
         "ssl": s.ssl,
         "allow_insecure": s.accept_invalid_certs(),
         "logging": s.logging,
+        "auto_resume": s.auto_resume,
+        "credential_source": st.auth.source(),
         "login_enabled": st.auth.configured(),
         "local_bypass": st.auth.local_bypass(),
         "has_user_token": !s.user_token.is_empty(),
@@ -243,6 +247,7 @@ struct SettingsUpdate {
     /// Accept self-signed / mismatched certificates (only meaningful with `ssl`).
     allow_insecure: Option<bool>,
     logging: Option<bool>,
+    auto_resume: Option<bool>,
     /// Per-media-type download folders (inside the download root). Blank restores the default.
     movie_path: Option<String>,
     show_path: Option<String>,
@@ -378,6 +383,9 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
             }
             if let Some(v) = u.logging {
                 s.logging = v;
+            }
+            if let Some(v) = u.auto_resume {
+                s.auto_resume = v;
             }
             Ok(())
         })
@@ -572,14 +580,11 @@ async fn thumb(State(st): State<AppState>, Query(q): Query<IdQuery>) -> Result<R
 // Downloads
 // ---------------------------------------------------------------------------------------------
 
-#[derive(Deserialize)]
-struct DownloadRequest {
-    media_type: MediaType,
-    scope: Scope,
-    id: String,
+async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadRequest>) -> ApiResult<Value> {
+    begin_download(&st, r, None).await
 }
 
-async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadRequest>) -> ApiResult<Value> {
+async fn begin_download(st: &AppState, r: DownloadRequest, pending: Option<&Pending>) -> ApiResult<Value> {
     if !crate::util::is_valid_id(&r.id) {
         return Err(ApiError::bad("invalid item id"));
     }
@@ -587,6 +592,11 @@ async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadReques
     let server = PlexServer::from_settings(&settings).map_err(|e| ApiError::bad(e.to_string()))?;
     let root = &st.cfg.download_dir;
     let base = download_base(root, &settings, r.media_type);
+    if let Some(p) = pending {
+        if p.source != server.source_id() || p.base != base {
+            return Err(ApiError::bad("Restore the original Plex server and download folder before resuming."));
+        }
+    }
     let incomplete = incomplete_for(root, &base);
     for dir in [&base, &incomplete] {
         if let Err(msg) = make_dir(dir).await {
@@ -595,15 +605,51 @@ async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadReques
         }
     }
     let plan_server = server.clone();
-    let (mt, scope, id) = (r.media_type, r.scope, r.id);
+    let (mt, scope, id) = (r.media_type, r.scope, r.id.clone());
     st.downloads
-        .start(scope, server, base, incomplete, async move { plan_server.plan(mt, scope, &id).await })
+        .start(r, pending.map(|p| p.ticket.as_str()), settings.auto_resume, server, base, incomplete,
+               async move { plan_server.plan(mt, scope, &id).await })
         .map_err(|e| ApiError::new(StatusCode::CONFLICT, format!("{e:#}")))?;
     Ok(Json(json!({ "started": true })))
 }
 
+pub async fn recover_at_startup(st: &AppState) {
+    if !st.settings.get().auto_resume || !st.auth.configured() { return; }
+    let Some(p) = st.downloads.recovery.get() else { return };
+    if !matches!(p.state, RecoveryState::Interrupted | RecoveryState::Failed) { return; }
+    match begin_download(st, p.request.clone(), Some(&p)).await {
+        Ok(_) => tracing::info!("automatically resuming incomplete download"),
+        Err(e) => st.logger.error(&format!("Could not automatically resume download: {}", e.message)),
+    }
+}
+
+#[derive(Deserialize)]
+struct RecoveryChoice {
+    ticket: String,
+    dismiss: bool,
+}
+
+async fn recover_download(State(st): State<AppState>, Json(choice): Json<RecoveryChoice>) -> ApiResult<Value> {
+    if choice.dismiss {
+        st.downloads.dismiss(&choice.ticket).map_err(|e| ApiError::new(StatusCode::CONFLICT, e.to_string()))?;
+        return Ok(Json(json!({ "dismissed": true })));
+    }
+    let pending = st.downloads.recovery.get().filter(|p| p.ticket == choice.ticket)
+        .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "The pending download changed. Refresh the page."))?;
+    begin_download(&st, pending.request.clone(), Some(&pending)).await
+}
+
 async fn download_status(State(st): State<AppState>) -> Json<Value> {
-    Json(serde_json::to_value(st.downloads.snapshot()).unwrap_or(Value::Null))
+    let snapshot = st.downloads.snapshot();
+    let mut status = serde_json::to_value(&snapshot).unwrap_or(Value::Null);
+    if !snapshot.active {
+        if let Some(p) = st.downloads.recovery.get() {
+            status["recovery"] = json!({
+                "ticket": p.ticket, "title": p.title, "file": p.file, "size": p.size, "state": p.state,
+            });
+        }
+    }
+    Json(status)
 }
 
 async fn download_pause(State(st): State<AppState>) -> ApiResult<Value> {

@@ -89,7 +89,10 @@ downloads/
 
 - **Change folder location** under **Settings → Folders per media type**. Enter `films` for `/downloads/films`, enter `/downloads` for the root, or clear the field to restore the default. Click **Save folders**.
 - **Use separate host folders** by uncommenting the matching variable in `.env` and volume in [docker-compose.yml](docker-compose.yml). Set the variable to an existing host folder and leave that media type’s folder at its default in Settings. Partial files stay under `DOWNLOAD_DIR/incomplete/`.
-- **Resume an interrupted transfer** by starting the same download again. **Cancel** removes the current partial file. Saverr cleans up partial files older than seven days at startup.
+- **Resume an interrupted transfer** with **Resume download** after restarting Saverr. **Dismiss** hides the prompt and keeps the partial file. You can also select the same download again. **Cancel** removes the current partial file.
+- **Settings → Resume failed downloads automatically** is off by default. When enabled, Saverr retries the last interrupted or failed transfer on startup and makes one extra attempt after 30 seconds if connection retries run out with progress saved. Manually paused jobs wait for you.
+
+Saverr tracks one request in `./config/download.json`. Starting a different download replaces the prompt. Recovery checks the Plex server and destination, then validates partial files before reusing them. Saverr cleans up partial files older than seven days at startup. A forced stop is logged on the next startup.
 
 ## Configuration
 
@@ -137,6 +140,7 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 
 | Symptom | What to check |
 | --- | --- |
+| Sign-in still uses the saved account after editing `.env` | Set both `SAVERR_USER` and `SAVERR_PASSWORD`, then run `docker compose up -d --force-recreate`. Check **Settings → Local network access → Active credentials** or look for `authentication configuration` in the startup log. A saved Docker bypass applies to the matching username. |
 | `Permission denied` on `/config` or `/downloads`, or Saverr keeps restarting | Check `docker compose logs saverr`. Docker may have created missing host folders as root. Make sure `./config` and `./downloads` (or `DOWNLOAD_DIR`) are writable by `PUID:PGID` (default `1000:1000`). For new, empty default folders, run `sudo chown 1000:1000 ./config ./downloads`, then `docker compose up -d`. |
 | A movie or show is missing | Search from the beginning of the title. Saverr uses Plex’s first-letter index. |
 | A download stays at 100% | After completion, open **Settings → Download diagnostics → Copy report** before starting another job. `sync_ms` measures the wait for disk writes. |

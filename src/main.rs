@@ -5,6 +5,7 @@ mod auth;
 mod config;
 mod download;
 mod plex;
+mod recovery;
 mod storage;
 mod util;
 
@@ -59,12 +60,13 @@ async fn main() -> Result<()> {
     let settings = Arc::new(SettingsStore::load(&cfg.config_dir)?);
     let auth = Arc::new(auth::Auth::load(&mut cfg)?);
     let mode = auth.mode();
+    tracing::info!(source = auth.source(), local_bypass = auth.local_bypass(), "authentication configuration");
     let logger = Arc::new(Logger::new(cfg.config_dir.clone(), settings.clone()));
     let state = AppState {
         auth,
         pending_pin: Default::default(),
         tv: Arc::new(PlexTv::new(&cfg.plex_tv_url)),
-        downloads: Arc::new(DownloadManager::new(logger.clone(), cfg.tuning.clone())),
+        downloads: Arc::new(DownloadManager::new(logger.clone(), cfg.tuning.clone(), &cfg.config_dir)),
         logger,
         settings: settings.clone(),
         cfg: Arc::new(cfg.clone()),
@@ -86,10 +88,11 @@ async fn main() -> Result<()> {
     }
 
     let downloads = state.downloads.clone();
-    let app = api::router(state);
     let listener = tokio::net::TcpListener::bind(cfg.bind)
         .await
         .with_context(|| format!("cannot listen on {}", cfg.bind))?;
+    api::recover_at_startup(&state).await;
+    let app = api::router(state);
     tracing::info!(
         "Saverr {} listening on http://{} (config: {}, downloads: {}, login: {})",
         plex::VERSION,
@@ -121,5 +124,5 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let term = std::future::pending::<()>();
     tokio::select! { _ = ctrl_c => {}, _ = term => {} }
-    tracing::info!("shutting down (partial downloads are kept and will resume next time)");
+    tracing::info!("shutting down (partial downloads are kept)");
 }

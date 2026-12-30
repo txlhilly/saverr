@@ -19,6 +19,7 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::watch;
 
 use crate::config::{Logger, Tuning};
+use crate::recovery::{DownloadRequest, Pending, State as RecoveryState, Store};
 use crate::plex::{check_part_key, Plan, PlexServer, Scope};
 use crate::storage::{publish, Dir};
 use std::collections::HashSet;
@@ -27,7 +28,7 @@ use tokio::io::AsyncReadExt;
 /// How long to wait for the server to start sending (original: 30 s).
 const START_TIMEOUT: Duration = Duration::from_secs(30);
 /// Partial files nobody resumed for this long are removed at startup.
-const ORPHAN_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
+pub(crate) const ORPHAN_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Free space that must remain after the download.
 const SPACE_MARGIN: u64 = 64 * 1024 * 1024;
 
@@ -228,13 +229,28 @@ impl std::error::Error for DlError {}
 
 pub struct DownloadManager {
     current: Mutex<Option<Arc<Job>>>,
+    pub recovery: Store,
     logger: Arc<Logger>,
     tuning: Tuning,
 }
 
 impl DownloadManager {
-    pub fn new(logger: Arc<Logger>, tuning: Tuning) -> Self {
-        Self { current: Mutex::new(None), logger, tuning }
+    pub fn new(logger: Arc<Logger>, tuning: Tuning, dir: &Path) -> Self {
+        Self { current: Mutex::new(None), recovery: Store::open(dir, &logger), logger, tuning }
+    }
+
+    pub fn dismiss(&self, ticket: &str) -> Result<()> {
+        let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        anyhow::ensure!(!cur.as_ref().is_some_and(|j| j.lock().state.is_active()), "A download is active");
+        self.check_ticket(ticket)?;
+        self.recovery.replace(None);
+        Ok(())
+    }
+
+    fn check_ticket(&self, ticket: &str) -> Result<()> {
+        anyhow::ensure!(self.recovery.get().is_some_and(|p| p.ticket == ticket),
+            "The pending download changed. Refresh the page.");
+        Ok(())
     }
 
     /// Called on shutdown: pause the active transfer so its `.part` file is flushed and resumable.
@@ -243,12 +259,17 @@ impl DownloadManager {
         if !job.lock().state.is_active() {
             return;
         }
+        if *job.ctl.borrow() == Ctl::Cancel { return; }
         job.ctl.send_replace(Ctl::Pause);
         for _ in 0..50 {
             if !matches!(job.lock().state, JobState::Transferring | JobState::Finalizing) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        if self.recovery.transition(RecoveryState::Running, RecoveryState::Interrupted)
+            || job.lock().state == JobState::Preparing {
+            self.logger.error("download failed: Saverr stopped during a download");
         }
     }
 
@@ -283,15 +304,21 @@ impl DownloadManager {
     }
 
     fn send_ctl(&self, wanted: Ctl, allowed: &[JobState]) -> Result<()> {
-        let job = self.current().ok_or_else(|| anyhow!("No download in progress"))?;
+        // Keep a subsequent job from replacing the recovery record during a control request.
+        let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
+        let job = current.as_ref().ok_or_else(|| anyhow!("No download in progress"))?;
         let state = job.lock().state;
         if !allowed.contains(&state) {
             bail!("That action is not available while the download is {:?}", state);
         }
-        job.ctl.send_replace(wanted);
         if wanted == Ctl::Run && state == JobState::Paused {
-            // Reflect the resume immediately; the runner confirms on its next step.
             job.set_state(JobState::Transferring);
+        }
+        job.ctl.send_replace(wanted);
+        match wanted {
+            Ctl::Pause => { self.recovery.transition(RecoveryState::Running, RecoveryState::Paused); }
+            Ctl::Run => { self.recovery.transition(RecoveryState::Paused, RecoveryState::Running); }
+            Ctl::Cancel => self.recovery.replace(None),
         }
         Ok(())
     }
@@ -312,7 +339,9 @@ impl DownloadManager {
     /// Fails if another job is still active.
     pub fn start<F>(
         self: &Arc<Self>,
-        scope: Scope,
+        request: DownloadRequest,
+        ticket: Option<&str>,
+        auto_resume: bool,
         server: PlexServer,
         download_dir: PathBuf,
         incomplete_dir: PathBuf,
@@ -321,6 +350,7 @@ impl DownloadManager {
     where
         F: std::future::Future<Output = Result<Plan>> + Send + 'static,
     {
+        let scope = request.scope;
         let (tx, rx) = watch::channel(Ctl::Run);
         let now = Instant::now();
         let job = Arc::new(Job {
@@ -362,17 +392,22 @@ impl DownloadManager {
                     bail!("A download is already in progress");
                 }
             }
+            if let Some(ticket) = ticket { self.check_ticket(ticket)?; }
+            if self.recovery.get().is_some_and(|p| p.request != request || p.source != server.source_id() || p.base != download_dir) {
+                self.recovery.replace(None);
+            }
             *cur = Some(job.clone());
         }
 
         let logger = self.logger.clone();
-        let tuning = self.tuning.clone();
+        let manager = self.clone();
         tokio::spawn(async move {
             // Run the job in its own task so a panic marks it failed instead of leaving the UI "busy" forever.
-            let worker = tokio::spawn(run_job(job.clone(), scope, server, download_dir, incomplete_dir, plan, rx, logger.clone(), tuning));
+            let worker = tokio::spawn(run_job(job.clone(), request, server, download_dir, incomplete_dir, plan, rx, manager.clone(), auto_resume));
             if let Err(e) = worker.await {
                 if e.is_panic() {
                     logger.error("download task panicked");
+                    manager.recovery.transition(RecoveryState::Running, RecoveryState::Failed);
                     job.finish(JobState::Failed, "Internal error. See the log for details.".to_string());
                 }
             }
@@ -383,17 +418,21 @@ impl DownloadManager {
 
 async fn run_job<F>(
     job: Arc<Job>,
-    scope: Scope,
+    request: DownloadRequest,
     server: PlexServer,
     download_dir: PathBuf,
     incomplete_dir: PathBuf,
     plan: F,
     mut rx: watch::Receiver<Ctl>,
-    logger: Arc<Logger>,
-    tuning: Tuning,
+    manager: Arc<DownloadManager>,
+    auto_resume: bool,
 ) where
     F: std::future::Future<Output = Result<Plan>>,
 {
+    let scope = request.scope;
+    let logger = &manager.logger;
+    let tuning = &manager.tuning;
+    let recovery = &manager.recovery;
     // 1. Resolve what to download.
     let plan = match plan.await {
         Ok(p) => p,
@@ -404,6 +443,7 @@ async fn run_job<F>(
         }
     };
     if *rx.borrow() == Ctl::Cancel {
+        recovery.replace(None);
         job.finish(JobState::Cancelled, String::new());
         return;
     }
@@ -474,6 +514,7 @@ async fn run_job<F>(
         i.bytes_total = tasks.iter().filter_map(|t| t.size).fold(0u64, u64::saturating_add);
     }
     if tasks.is_empty() {
+        recovery.replace(None);
         let msg = if skipped > 0 {
             "Nothing to download: all files already exist.".to_string()
         } else {
@@ -489,19 +530,26 @@ async fn run_job<F>(
         job.finish(JobState::Failed, format!("{e}"));
         return;
     }
-    job.set_state(JobState::Transferring);
     let client = server.streaming_client().clone();
     let mut cancelled = false;
     let mut failure: Option<anyhow::Error> = None;
     let mut current_part: Option<PathBuf> = None;
 
     'files: for task in &tasks {
-        {
+        let file = {
             let mut i = job.lock();
             i.current_file = task.dest.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
             i.bytes_current = 0;
-        }
+            i.current_file.clone()
+        };
         current_part = Some(task.temp.clone());
+        recovery.replace(Some(Pending {
+            ticket: uuid::Uuid::new_v4().to_string(),
+            request: request.clone(), source: server.source_id(), base: download_dir.clone(),
+            title: plan.title.clone(), file, size: task.size,
+            state: RecoveryState::Running,
+        }));
+        let mut extra_resume = auto_resume;
         let mut failures = 0usize;
         loop {
             if wait_while_paused(&job, &mut rx).await == Ctl::Cancel {
@@ -527,6 +575,16 @@ async fn run_job<F>(
                         failures = 0;
                     }
                     let Some(delay) = tuning.retry_delays.get(failures).copied() else {
+                        if extra_resume && job.lock().bytes_current > 0 {
+                            extra_resume = false;
+                            job.lock().message = "Retries exhausted. Resuming automatically in 30 seconds…".into();
+                            tracing::info!("scheduling automatic download resume after transient failure");
+                            if sleep_or_cancel(&mut rx, Duration::from_secs(30)).await {
+                                cancelled = true;
+                                break 'files;
+                            }
+                            continue;
+                        }
                         failure = Some(e);
                         break 'files;
                     };
@@ -566,16 +624,23 @@ async fn run_job<F>(
     }
 
     if cancelled {
+        recovery.replace(None);
         job.finish(JobState::Cancelled, String::new());
     } else if let Some(e) = failure {
         let msg = if e.downcast_ref::<DlError>().is_some() { format!("{e}") } else { format!("{e:#}") };
         logger.error(&format!("download failed: {e:#}"));
         let kept = current_part.as_ref().is_some_and(|p| p.exists());
+        if kept {
+            recovery.transition(RecoveryState::Running, RecoveryState::Failed);
+        } else {
+            recovery.replace(None);
+        }
         let msg = if kept { format!("{msg}. The partial file was kept; start the download again to resume.") } else { msg };
         job.finish(JobState::Failed, msg);
     } else {
         let bytes = job.lock().bytes_finished;
         tracing::info!("download completed: {} ({} files, {})", plan.title, tasks.len(), crate::util::byte_size(bytes));
+        recovery.replace(None);
         job.finish(JobState::Completed, String::new());
     }
 }
@@ -588,8 +653,11 @@ async fn sleep_or_cancel(rx: &mut watch::Receiver<Ctl>, d: Duration) -> bool {
         tokio::select! {
             _ = &mut sleep => return false,
             changed = rx.changed() => {
-                if changed.is_err() || *rx.borrow_and_update() == Ctl::Cancel {
-                    return true;
+                if changed.is_err() { return true; }
+                match *rx.borrow_and_update() {
+                    Ctl::Cancel => return true,
+                    Ctl::Pause => return false,
+                    Ctl::Run => {}
                 }
             }
         }
