@@ -2,7 +2,7 @@
 
 ## Overview
 
-Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from Plex to your server.
+Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from local and remote Plex servers.
 
 ## Screenshots
 
@@ -27,24 +27,24 @@ Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from 
 
 ## Features
 
-- Search by movie, TV show or artist.
-- Download individual files, full seasons, entire shows, albums or an artist’s full collection.
+- Search by Movie, TV show or Artist (music, audiobooks, and other audio content supported by Plex).
+- Download individual files, full seasons, entire shows, albums, or an artist’s full collection.
 - Pause, resume or cancel a download. Reopen Saverr to check progress.
-- Choose a separate destination for each media type.
+- Choose a separate destination for each media type or use default structure defined below.
 
 ## Requirements
 
-- Docker with Compose v2
-- Access to a Plex Media Server with downloadable media
-- Host folders for configuration and downloads, writable by Saverr’s user (default `1000:1000`)
+- Docker / Docker Compose
+- Plex Server (Can be used on your own server or a remote friends server as well)
 
 ## Quick start
 
-Run these commands as your regular user for the default setup. For custom paths or user IDs, review [Configuration](#configuration) before starting Compose.
+Run these commands as your regular user for a fresh install. To use a different download folder, set `DOWNLOAD_DIR` in `.env` and create that folder in place of `downloads` before starting Compose.
 
 ```sh
 git clone https://github.com/bjjnbbq-ninja/saverr.git
 cd saverr
+cp example.env .env
 mkdir -p config downloads
 docker compose up -d --build
 ```
@@ -53,15 +53,21 @@ Open [localhost:9393](http://localhost:9393) or use your server’s local IP on 
 
 ## Connecting to Plex
 
-**Discovery setup**: Select **Link with Plex** → **Open Plex to sign in** and approve access. Back in Saverr, select **List Servers**, choose a connection and click **Use**.
+### Discovery setup:
+1. Under **Settings** select **Link with Plex** → **Open Plex to sign in** and approve access. Close the Plex approval browser window.
+2. Back in Saverr, select **List Servers**, 
+3. Choose a connection and click **Use**.
 
-**Manual setup**: Expand **Enter server manually**, enter the server’s `host:port` and its server access token, then click **Save**.
+### Manual setup:
+1. Expand **Enter server manually**
+2. Enter the server’s `host:port` and its server access token
+3. Click **Save**.
 
 Select **Test connection**. Once connected, close Settings, search for a title and select **Download**.
 
 ## Download locations
 
-Saverr mounts the host’s `DOWNLOAD_DIR` (default `./downloads`) at `/downloads` and creates the following layout.
+Compose mounts the host folder specified by `DOWNLOAD_DIR` in `.env` at `/downloads` inside Saverr. With the supplied `./downloads` setting, the host layout looks like this.
 
 ```text
 downloads/
@@ -80,21 +86,24 @@ downloads/
 
 **Single episodes and tracks** go directly into `tv-shows/` and `albums/`. **Bulk downloads** use the nested show and artist folders.
 
-- **Change a folder** under **Settings → Folders per media type**. Enter `films` for `/downloads/films`, enter `/downloads` for the root, or clear the field to restore the default. Click **Save folders**.
-- **Use another volume** by mounting it at the matching container path. See the commented example under `x-runtime.volumes` in [docker-compose.yml](docker-compose.yml).
+- **Change folder location** under **Settings → Folders per media type**. Enter `films` for `/downloads/films`, enter `/downloads` for the root, or clear the field to restore the default. Click **Save folders**.
+- **Use separate host folders** by uncommenting the matching variable in `.env` and volume in [docker-compose.yml](docker-compose.yml). Set the variable to an existing host folder and leave that media type’s folder at its default in Settings. Partial files stay under `DOWNLOAD_DIR/incomplete/`.
 - **Resume an interrupted transfer** by starting the same download again. **Cancel** removes the current partial file. Saverr cleans up partial files older than seven days at startup.
 
 ## Configuration
 
-The default setup needs no `.env`. If you copy [example.env](example.env), replace its sample `DOWNLOAD_DIR` with an existing host folder.
+Copy [example.env](example.env) to `.env` alongside `docker-compose.yml`. Compose requires a nonempty `DOWNLOAD_DIR`. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
 
-| Variable | Default | Purpose |
+| Variable | Example or default | Purpose |
 | --- | --- | --- |
-| `DOWNLOAD_DIR` | `./downloads` | Host folder for completed and partial files |
+| `DOWNLOAD_DIR` | `./downloads` | Required host folder for partial and completed files |
+| `DOWNLOAD_DIR_MOVIES` | Unset | Optional host folder for `/downloads/movies` |
+| `DOWNLOAD_DIR_TVSHOWS` | Unset | Optional host folder for `/downloads/tv-shows` |
+| `DOWNLOAD_DIR_ARTISTS` | Unset | Optional host folder for `/downloads/albums` |
 | `PUID` / `PGID` | `1000` / `1000` | User and group that run Saverr |
 | `SAVERR_USER` / `SAVERR_PASSWORD` | Unset | Supply both credentials to skip account creation |
 | `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | Unset | Paths to mounted credentials, such as `/run/secrets/saverr_password`. Choose one source per field |
-| `SAVERR_VERSION` | `latest` | Tag for the locally built image |
+| `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/bjjnbbq-ninja/saverr` |
 
 ## Security
 
@@ -104,7 +113,7 @@ Saverr stores Plex tokens in `./config/settings.json`. Keep that folder private.
 
 ## Updating Saverr
 
-From the project directory, keep `./config`, `.env` and your download folder in place.
+Keep `./config`, `.env` and your download folders in place. If upgrading from a version with no `.env`, copy `example.env` to `.env` after pulling. Set `DOWNLOAD_DIR` to your existing host folder before starting Saverr.
 
 ```sh
 git pull --ff-only
@@ -121,7 +130,8 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 
 | Symptom | What to check |
 | --- | --- |
-| Saverr won’t start | Run `docker compose logs storage-check`. Confirm both host folders exist and are writable by `PUID` and `PGID`. |
+| Compose reports that `DOWNLOAD_DIR` is missing or empty | Create `.env` from `example.env` if absent, or set `DOWNLOAD_DIR` in your existing `.env`. |
+| `Permission denied` on `/config` or `/downloads`, or Saverr keeps restarting | Check `docker compose logs saverr`. Docker may have created missing host folders as root. Make sure `./config` and `./downloads` (or `DOWNLOAD_DIR`) are writable by `PUID:PGID` (default `1000:1000`). For new, empty default folders, run `sudo chown 1000:1000 ./config ./downloads`, then `docker compose up -d`. |
 | A movie or show is missing | Search from the beginning of the title. Saverr uses Plex’s first-letter index. |
 | A download stays at 100% | After completion, open **Settings → Download diagnostics → Copy report** before starting another job. `sync_ms` measures the wait for disk writes. |
 
@@ -148,4 +158,6 @@ node tests/finalizing_ui.js
 
 Saverr is an independent Rust rewrite of [ninthwalker/saverr](https://github.com/ninthwalker/saverr). It reuses the original interface images and is distributed under the [MIT License](LICENSE).
 
-Claude and Codex assisted with implementation, documentation and testing. The maintainer directed the design and tested the app against a live Plex server. Saverr is unaffiliated with Plex, Inc.
+Claude and Codex assisted with implementation, documentation and testing. The maintainer directed the design and tested the app against a live Plex server.
+
+Saverr is unaffiliated with Plex, Inc.

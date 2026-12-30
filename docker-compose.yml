@@ -1,60 +1,31 @@
-x-runtime: &runtime
-  image: saverr:${SAVERR_VERSION:-latest}
-  user: "${PUID:-1000}:${PGID:-1000}"
-  read_only: true
-  tmpfs: ["/tmp"]
-  cap_drop: [ALL]
-  security_opt:
-    - no-new-privileges:true
-  # Create these host folders as your own user before starting Compose.
-  volumes:
-    - type: bind
-      source: ./config
-      target: /config
-      bind:
-        create_host_path: false
-    - type: bind
-      source: "${DOWNLOAD_DIR:-./downloads}"
-      target: /downloads
-      bind:
-        create_host_path: false
-    # Optional separate media mount. Create the host directory first.
-    # - type: bind
-    #   source: /srv/media/movies
-    #   target: /downloads/movies
-    #   bind:
-    #     create_host_path: false
-
 services:
-  storage-check:
-    <<: *runtime
-    # Use the same local image that Compose builds for saverr.
-    pull_policy: never
-    command: ["--check-storage"]
-    restart: "no"
-    network_mode: none
-    healthcheck:
-      disable: true
   saverr:
-    <<: *runtime
     build: .
     container_name: saverr
-    depends_on:
-      storage-check:
-        condition: service_completed_successfully
+    image: ghcr.io/bjjnbbq-ninja/saverr:${SAVERR_VERSION:-latest}
+    user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      # Leave empty for account creation in Saverr. External credentials override the saved account.
       SAVERR_USER: "${SAVERR_USER:-}"
       SAVERR_PASSWORD: "${SAVERR_PASSWORD:-}"
-      SAVERR_USER_FILE: "${SAVERR_USER_FILE:-}"
-      SAVERR_PASSWORD_FILE: "${SAVERR_PASSWORD_FILE:-}"
-      # For Docker secrets, see the README for mounts under /run/secrets.
+      # SAVERR_USER_FILE: "${SAVERR_USER_FILE:-}"
+      # SAVERR_PASSWORD_FILE: "${SAVERR_PASSWORD_FILE:-}"
       # RUST_LOG: debug
+    volumes:
+      - ./config:/config
+      - ${DOWNLOAD_DIR}:/downloads
+      # Optional media mounts. Define variables in .env.
+      # - ${DOWNLOAD_DIR_MOVIES}:/downloads/movies
+      # - ${DOWNLOAD_DIR_TVSHOWS}:/downloads/tv-shows
+      # - ${DOWNLOAD_DIR_ARTISTS}:/downloads/albums
     ports:
       - "9393:9393"
     restart: unless-stopped
-    # Give a running download time to pause and flush its partial file when the container stops.
-    stop_grace_period: 15s
+    read_only: true
+    security_opt:
+      - no-new-privileges:true
+    tmpfs: ["/tmp"]
+    cap_drop: [ALL]
+    stop_grace_period: 15s          # Graceful pause/flush of running download
     logging:
       driver: json-file
       options:

@@ -147,7 +147,7 @@
     <h3>3. Options</h3>
     <label class="field-label" for="dl-dir">Default download folder</label>
     <input id="dl-dir" type="text" readonly>
-    <p class="note">This is the folder mounted at <code>/downloads</code> in <code>docker-compose.yml</code>. Finished movies, TV shows and albums are saved in subfolders of it (<code>movies</code>, <code>tv-shows</code>, <code>albums</code>) unless you change them below.</p>
+    <p class="note">Set the host folder with <code>DOWNLOAD_DIR</code> in <code>.env</code>. Saverr sees it as <code>/downloads</code> and saves finished files in <code>movies</code>, <code>tv-shows</code> and <code>albums</code> unless you change the folders below.</p>
     <details id="folders">
       <summary>Folders per media type</summary>
       <p class="note">Each box shows where that media type is saved. <b>You do not need to change anything.</b> To use a different folder, type its full path (<code>/downloads/films</code>) or just a folder name (<code>films</code>); it must be inside the default download folder. Clear a box and save to restore its default.</p>
