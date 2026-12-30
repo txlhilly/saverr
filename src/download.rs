@@ -44,6 +44,7 @@ pub enum JobState {
     Idle,
     Preparing,
     Transferring,
+    Finalizing,
     Paused,
     Completed,
     Failed,
@@ -52,7 +53,7 @@ pub enum JobState {
 
 impl JobState {
     fn is_active(self) -> bool {
-        matches!(self, JobState::Preparing | JobState::Transferring | JobState::Paused)
+        matches!(self, JobState::Preparing | JobState::Transferring | JobState::Finalizing | JobState::Paused)
     }
 }
 
@@ -241,7 +242,7 @@ impl DownloadManager {
         }
         job.ctl.send_replace(Ctl::Pause);
         for _ in 0..50 {
-            if job.lock().state != JobState::Transferring {
+            if !matches!(job.lock().state, JobState::Transferring | JobState::Finalizing) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(100)).await;
@@ -509,6 +510,7 @@ async fn run_job<F>(
                     break 'files;
                 }
                 Err(e) if e.downcast_ref::<Transient>().is_some() => {
+                    job.set_state(JobState::Transferring);
                     // Progress in this attempt means the connection was fine for a while: start counting again.
                     if job.lock().bytes_current > progress_before {
                         failures = 0;
@@ -723,6 +725,10 @@ impl SpaceBudget {
 }
 
 fn require_space(path: &Path, need: u64, label: &str) -> Result<()> {
+    space_headroom(path, need, label).map(|_| ())
+}
+
+fn space_headroom(path: &Path, need: u64, label: &str) -> Result<u64> {
     let available = crate::config::blocking(|| free_space(path));
     #[cfg(unix)]
     anyhow::ensure!(available.is_some(), "Cannot check free space on the {label} disk");
@@ -732,8 +738,39 @@ fn require_space(path: &Path, need: u64, label: &str) -> Result<()> {
             bail!("Not enough free space on the {label} disk: {} needed including reserve, {} free",
                   crate::util::byte_size(required), crate::util::byte_size(free));
         }
+        return Ok(free - required);
     }
-    Ok(())
+    Ok(0)
+}
+
+const MIB: u64 = 1024 * 1024;
+
+fn check_interval(headroom: u64) -> u64 {
+    (headroom / 8).clamp(8 * MIB, 256 * MIB)
+}
+
+// Check the full remaining size for known-length transfers. For unknown
+// lengths, authorize only a bounded window that fits above the reserve.
+#[derive(Default)]
+struct SpaceChecks {
+    remaining: u64,
+    count: u64,
+    elapsed: Duration,
+}
+
+impl SpaceChecks {
+    fn before_write(&mut self, path: &Path, left: Option<u64>, chunk: u64, label: &str) -> Result<()> {
+        if self.remaining < chunk {
+            let start = Instant::now();
+            let need = left.unwrap_or(chunk.max(8 * MIB));
+            let extra = space_headroom(path, need, label)?;
+            self.elapsed += start.elapsed();
+            self.count += 1;
+            self.remaining = check_interval(extra).max(chunk).min(need.saturating_add(extra));
+        }
+        self.remaining -= chunk;
+        Ok(())
+    }
 }
 
 async fn check_free_space(tasks: &[FileTask], download_dir: &Path, incomplete_dir: &Path, source: &str) -> Result<()> {
@@ -818,6 +855,61 @@ fn part_path(dest: &Path) -> PathBuf {
     let mut s = dest.as_os_str().to_owned();
     s.push(".part");
     PathBuf::from(s)
+}
+
+// Linux writeback is a scheduling hint only. Never wait for the disk here
+// or replace the checked sync_all before publication. Limit the blocking
+// pool to one outstanding hint for this transfer.
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+#[derive(Default)]
+struct Writeback {
+    handle: Option<Arc<(tokio::fs::File, std::sync::atomic::AtomicBool)>>,
+    offset: u64,
+    requests: u64,
+}
+
+#[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+impl Writeback {
+    const WINDOW: u64 = 128 * MIB;
+
+    async fn new(file: &tokio::fs::File, offset: u64, limit: Option<u64>) -> Self {
+        let mut state = Self { offset, ..Default::default() };
+        if limit.is_none_or(|end| end.saturating_sub(offset) >= Self::WINDOW) {
+            match file.try_clone().await {
+                Ok(f) => state.handle = Some(Arc::new((f, std::sync::atomic::AtomicBool::new(true)))),
+                Err(e) => tracing::warn!("Background writeback unavailable: {e}"),
+            }
+        }
+        state
+    }
+
+    fn schedule(&mut self, written: u64) {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::Ordering;
+        let Some(handle) = &self.handle else { return };
+        if written.saturating_sub(self.offset) < Self::WINDOW
+            || !handle.1.swap(false, Ordering::Relaxed)
+        {
+            return;
+        }
+        let handle = Arc::clone(handle);
+        let start = self.offset;
+        self.offset = written;
+        self.requests += 1;
+        tokio::task::spawn_blocking(move || {
+            // SAFETY: the Arc owns a live descriptor through the syscall.
+            // These two 64-bit Linux targets use (fd, offset, length, flags).
+            let rc = unsafe {
+                libc::syscall(libc::SYS_sync_file_range, handle.0.as_raw_fd(),
+                              start as i64, (written - start) as i64, 2u32 /* SYNC_FILE_RANGE_WRITE */)
+            };
+            if rc == 0 {
+                handle.1.store(true, Ordering::Relaxed);
+            } else {
+                tracing::warn!("Background writeback disabled for this transfer: {}", std::io::Error::last_os_error());
+            }
+        });
+    }
 }
 
 async fn download_file(
@@ -919,8 +1011,11 @@ async fn download_file(
         f
     };
     let mut written = start_offset;
-    require_space(&staging.path, limit.unwrap_or(0).saturating_sub(written), "download")?;
-    let mut unchecked = 0u64;
+    let mut checks = SpaceChecks::default();
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let mut writeback = Writeback::new(&file, start_offset, limit).await;
+    let transfer_start = Instant::now();
+    let mut last_write = transfer_start;
     {
         let mut i = job.lock();
         i.bytes_current = written;
@@ -960,14 +1055,12 @@ async fn download_file(
                     }
                     Ok(Some(Ok(bytes))) => {
                         let next = checked_length(written, bytes.len() as u64, limit)?;
-                        if unchecked < bytes.len() as u64 {
-                            unchecked = (8 * 1024 * 1024u64).max(bytes.len() as u64);
-                            let need = limit.map_or(unchecked, |n| n - written);
-                            require_space(&staging.path, need, "download")?;
-                        }
-                        unchecked -= bytes.len() as u64;
+                        checks.before_write(&staging.path, limit.map(|n| n - written), bytes.len() as u64, "download")?;
                         file.write_all(&bytes).await.with_context(|| format!("cannot write {}", task.temp.display()))?;
                         written = next;
+                        last_write = Instant::now();
+                        #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+                        writeback.schedule(written);
                         job.lock().bytes_current = written;
                     }
                 }
@@ -975,8 +1068,17 @@ async fn download_file(
         }
     }
 
+    job.set_state(JobState::Finalizing);
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    let hints = writeback.requests;
+    #[cfg(not(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64"))))]
+    let hints = 0u64;
+    let finalize_start = Instant::now();
+    let eof_wait = finalize_start.duration_since(last_write);
     file.flush().await?;
+    let sync_start = Instant::now();
     file.sync_all().await.with_context(|| format!("cannot write {}", part.display()))?;
+    let sync_end = Instant::now();
     drop(file);
     // Verify before the file gets its real name.
     if let Some(t) = file_total {
@@ -993,8 +1095,25 @@ async fn download_file(
             return Err(transient(anyhow!("Downloaded size ({written} bytes) does not match the expected size ({expected} bytes)")));
         }
     }
-    move_into_place(job, &part, &task.dest).await?;
+    let placement_start = Instant::now();
+    let result = relocate(job, &part, &task.dest).await;
+    job.lock().moving = false;
+    let placement_end = Instant::now();
+    let copied = result.with_context(|| format!("cannot save {}", task.dest.display()))?;
     let _ = tokio::fs::remove_file(meta_path(&part)).await;
+    tracing::info!(
+        bytes = written, resumed_at = start_offset,
+        transfer_ms = last_write.duration_since(transfer_start).as_millis() as u64,
+        space_checks = checks.count, space_check_ms = checks.elapsed.as_millis() as u64,
+        writeback_hints = hints, eof_wait_ms = eof_wait.as_millis() as u64,
+        flush_ms = sync_start.duration_since(finalize_start).as_millis() as u64,
+        sync_ms = sync_end.duration_since(sync_start).as_millis() as u64,
+        verify_ms = placement_start.duration_since(sync_end).as_millis() as u64,
+        copied = copied, placement_ms = placement_end.duration_since(placement_start).as_millis() as u64,
+        cleanup_ms = placement_end.elapsed().as_millis() as u64,
+        finalize_ms = finalize_start.elapsed().as_millis() as u64,
+        "download timing"
+    );
     finish_file(job, written);
     Ok(FileOutcome::Done)
 }
@@ -1003,13 +1122,6 @@ fn checked_length(written: u64, chunk: u64, limit: Option<u64>) -> Result<u64> {
     let next = written.checked_add(chunk).context("Downloaded size overflow")?;
     anyhow::ensure!(limit.is_none_or(|n| next <= n), "Download exceeds expected size");
     Ok(next)
-}
-
-/// Move a finished file from the incomplete folder to its final location.
-async fn move_into_place(job: &Arc<Job>, from: &Path, to: &Path) -> Result<()> {
-    let result = relocate(job, from, to).await;
-    job.lock().moving = false;
-    result.map(|_| ()).with_context(|| format!("cannot save {}", to.display()))
 }
 
 /// Same filesystem: an atomic rename. Different filesystems (for example when the movie folder is its
@@ -1025,22 +1137,19 @@ async fn relocate(job: &Arc<Job>, from: &Path, to: &Path) -> Result<bool> {
     job.lock().moving = true;
     let mut input = safe_options().read(true).open(from).await?;
     let expected = regular(&input).await?;
-    require_space(&dest_dir.path, expected, "destination")?;
+    let mut checks = SpaceChecks::default();
     let tmp = dest_dir.path.join(format!(".saverr-{}.part", uuid::Uuid::new_v4()));
     let mut output = safe_options().write(true).create_new(true).open(&tmp).await?;
     let result = async {
         let mut buf = vec![0u8; 256 * 1024];
         let mut copied = 0u64;
-        let mut next_check = 8 * 1024 * 1024;
         loop {
             let n = input.read(&mut buf).await?;
             if n == 0 { break; }
-            if copied >= next_check {
-                require_space(&dest_dir.path, expected - copied, "destination")?;
-                next_check = copied.saturating_add(8 * 1024 * 1024);
-            }
-            copied = checked_length(copied, n as u64, Some(expected))?;
+            let next = checked_length(copied, n as u64, Some(expected))?;
+            checks.before_write(&dest_dir.path, Some(expected - copied), n as u64, "destination")?;
             output.write_all(&buf[..n]).await?;
+            copied = next;
         }
         anyhow::ensure!(expected == copied, "copy to the final folder was incomplete");
         output.flush().await?;
@@ -1114,6 +1223,41 @@ mod tests {
             }),
             ctl: tx,
         })
+    }
+
+    #[test]
+    fn finalizing_is_active_without_transfer_metrics() {
+        let job = test_job();
+        job.lock().speed = 2000.0;
+        job.set_state(JobState::Finalizing);
+        let s = job.snapshot();
+        assert!(s.active);
+        assert_eq!(s.speed_bps, 0);
+        assert_eq!(s.eta_secs, None);
+        assert_eq!(serde_json::to_value(s).unwrap()["state"], "finalizing");
+    }
+
+    #[test]
+    fn check_frequency_tracks_spare_capacity() {
+        assert_eq!(check_interval(0), 8 * MIB);
+        assert_eq!(check_interval(512 * MIB), 64 * MIB);
+        assert_eq!(check_interval(u64::MAX), 256 * MIB);
+    }
+
+    #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
+    #[tokio::test]
+    async fn writeback_counts_only_new_bytes_after_resume() {
+        let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let file = safe_options().write(true).create_new(true).open(&path).await.unwrap();
+        let offset = Writeback::WINDOW;
+        file.set_len(offset * 2).await.unwrap();
+        let mut w = Writeback::new(&file, offset, Some(offset * 2)).await;
+        w.schedule(offset * 2 - 1);
+        assert_eq!(w.requests, 0);
+        w.schedule(offset * 2);
+        assert_eq!(w.requests, 1);
+        file.sync_all().await.unwrap();
+        std::fs::remove_file(path).unwrap();
     }
 
     #[tokio::test]

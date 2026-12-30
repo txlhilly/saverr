@@ -22,11 +22,11 @@ Nothing in `.env` is required. Open <http://localhost:9393>, click the gear icon
 
 ```
 Your server (host)                   Inside the container
-./downloads  ── mounted as ───────>  /downloads              default download folder
-                                      ├─ movies/             finished movies         (default, changeable)
-                                      ├─ tv-shows/           finished TV shows       (default, changeable)
-                                      ├─ albums/             finished music          (default, changeable)
-                                      └─ incomplete/         unfinished downloads    (automatic, hidden from the UI)
+./downloads  ── mounted as ──>  /downloads              default download folder
+                                 ├─ movies/             finished movies         (default, changeable)
+                                 ├─ tv-shows/           finished TV shows       (default, changeable)
+                                 ├─ albums/             finished music          (default, changeable)
+                                 └─ incomplete/         unfinished downloads    (automatic, hidden from the UI)
 ```
 
 You do not have to configure anything for this layout. The three subfolders are created automatically.
@@ -76,6 +76,25 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 - **Tokens.** Plex tokens are never sent to the browser and are stored in `settings.json` (owner-only). Pointing Saverr at a different server requires entering that server's own token in the same step, so a token saved for one server is never sent to an address you typed in. Redirects to a different host or port are not followed, so Plex tokens cannot be forwarded elsewhere. Error messages shown in the browser are short; detail goes to the log.
 - **HTTPS to Plex.** Saverr verifies certificates by default. Only enable **Allow self-signed certificates** if you trust the network and understand that this disables certificate verification. Changing the server address clears the exception. Older configurations without an explicit preference now verify certificates.
 - **Hardening.** Part paths from Plex are validated (no `..`, no encoded dots or slashes), file names are sanitised, JSON answers from Plex are capped at 64 MiB, the container runs as a non-root user with a read-only root filesystem and no capabilities, and the page is served with a strict Content-Security-Policy.
+
+## Checking download completion time
+
+At the end of a transfer, **Finalizing download** means Saverr is flushing, syncing and verifying the file before publishing it. Pause and Cancel are unavailable during this step. A separate destination mount may also show **Moving to final folder** while the file is copied.
+
+Run `docker compose logs -f saverr` at the default log level. Each successful file produces a `download timing` line. Times are in milliseconds. The optional error log in Settings is separate.
+
+| Field | What it measures |
+|---|---|
+| `transfer_ms` | Streaming time for the successful attempt, including disk writes and free-space checks |
+| `space_checks`, `space_check_ms` | Number and total duration of staging-space checks during streaming |
+| `writeback_hints` | Number of background write requests scheduled on 64-bit x86 or ARM Linux, usually one per 128 MiB of new data |
+| `eof_wait_ms` | Time from the last write to the end of the server response |
+| `finalize_ms` | Total time after the response ends, including the steps below |
+| `flush_ms`, `sync_ms` | Time draining pending writes and waiting for the staging disk to confirm them |
+| `verify_ms`, `placement_ms`, `cleanup_ms` | Time checking sizes, publishing the file and removing its partial-file metadata |
+| `copied` | True if placement required a full copy, including a second disk sync |
+
+Background writeback is optional. If the filesystem refuses it, Saverr logs a warning and continues with the required final sync. For a comparison, use the same file and storage layout and check that `resumed_at=0` in both runs.
 
 ## Troubleshooting
 

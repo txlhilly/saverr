@@ -315,12 +315,21 @@ function renderJob(j) {
       pause.hidden = true;
       cancel.hidden = false;
       break;
+    case 'finalizing':
+      title.textContent = j.moving
+        ? `Moving to final folder: ${j.current_file}`
+        : `Finalizing download: ${j.current_file}`;
+      prog.textContent = j.moving ? 'Copying to the destination disk…' : 'Saving remaining data to disk…';
+      bar.hidden = false;
+      bar.value = j.percent;
+      pause.hidden = true;
+      cancel.hidden = true;
+      break;
     case 'transferring':
     case 'paused': {
       title.textContent = multi
         ? `Completed: ${j.files_done} of ${j.files_total} ${j.unit}${skipped}`
         : `Downloading: ${j.current_file}`;
-      if (j.moving) title.textContent = `Moving to final folder: ${j.current_file}`;
       if (j.state === 'paused') {
         prog.textContent = 'Download Paused!';
         prog.className = 'dl-progress paused';
@@ -337,9 +346,12 @@ function renderJob(j) {
       break;
     }
     case 'completed': {
-      const t = j.elapsed_secs < 60 ? `${j.elapsed_secs} seconds` : `${Math.floor(j.elapsed_secs / 60)} minutes`;
+      const minutes = Math.floor(j.elapsed_secs / 60);
+      const seconds = j.elapsed_secs % 60;
+      const t = [minutes && `${minutes} minute${minutes === 1 ? '' : 's'}`,
+        (!minutes || seconds) && `${seconds} second${seconds === 1 ? '' : 's'}`].filter(Boolean).join(', ');
       title.className = 'dl-title ok';
-      title.textContent = j.message || `Download Completed in: ${t}${j.skipped ? skipped : ''}`;
+      title.textContent = j.message || `Download Completed in ${t}${j.skipped ? skipped : ''}`;
       prog.textContent = '';
       bar.hidden = true; pause.hidden = true; cancel.hidden = true;
       break;
