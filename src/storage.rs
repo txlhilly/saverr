@@ -61,6 +61,15 @@ impl Dir {
     }
 }
 
+/// Run once under the service UID before starting the restartable container.
+pub fn check_mount(path: &Path) -> io::Result<()> {
+    let dir = Dir::open(path, false)?;
+    let probe = dir.path.join(format!(".saverr-check-{}", uuid::Uuid::new_v4()));
+    let file = File::options().create_new(true).write(true).open(&probe)?;
+    drop(file);
+    fs::remove_file(probe)
+}
+
 /// Publish without replacing any existing directory entry. Some filesystems
 /// support exclusive rename but not hard links, or vice versa.
 pub fn publish(from: &Path, to: &Path) -> io::Result<()> {
@@ -90,6 +99,17 @@ pub fn publish(from: &Path, to: &Path) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_check_leaves_no_files_and_never_creates_missing_mounts() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        assert!(check_mount(&dir).is_err());
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        check_mount(&dir).unwrap();
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[cfg(unix)]
     #[test]

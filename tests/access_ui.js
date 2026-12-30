@@ -6,14 +6,19 @@ const html = fs.readFileSync(require.resolve('../static/index.html'), 'utf8');
 const source = fs.readFileSync(require.resolve('../static/app.js'), 'utf8');
 const submit = { preventDefault() {} };
 
-async function open(session) {
+async function open(session, configured = true) {
   const elements = {};
   for (const [, tag, id] of html.matchAll(/<([^>]*?\bid="([^"]+)"[^>]*)>/g)) {
     elements[id] = { hidden: /\bhidden\b/.test(tag), checked: /\bchecked\b/.test(tag),
       value: '', focus() {}, addEventListener() {}, select() { this.selected = true; },
+      classList: { remove() {}, toggle() {} }, replaceChildren() {},
       setSelectionRange(start, end) { this.range = [start, end]; } };
   }
   const requests = [];
+  elements.settings.showModal = function () {
+    assert.ok(!this.open);
+    this.open = true;
+  };
   let reloads = 0;
   const document = { querySelectorAll: () => [], addEventListener() {}, getElementById: id => elements[id] };
   const context = {
@@ -23,7 +28,8 @@ async function open(session) {
       const payload = {
         '/api/auth/session': session,
         '/api/auth/local-access': { signed_in: session.signed_in, local: init.body && JSON.parse(init.body).local_bypass },
-        '/api/status': { configured: true },
+        '/api/status': { configured, message: 'Connect to Plex' },
+        '/api/settings': { configured, paths: {}, defaults: {}, version: 'test' },
         '/api/download/status': { state: 'idle', timing: { sync_ms: 500 } },
       }[url];
       const denied = init.body && JSON.parse(init.body).password === 'wrong';
@@ -66,7 +72,16 @@ async function open(session) {
   await signIn.elements['access-form'].onsubmit(submit);
   assert.equal(signIn.requests.at(-1).url, '/api/auth/login');
   assert.equal(signIn.reloads(), 1);
+  for (const session of [{ signed_in: true }, { local: true }]) {
+    const first = await open(session, false);
+    assert.equal(first.elements.settings.open, true);
+    assert.equal(first.elements['current-server'].textContent, 'none');
+    first.elements.settings.open = false;
+    await first.context.onSettingsClosed();
+    assert.equal(first.elements.settings.open, false, 'dismissing setup must leave it closed');
+  }
   const signed = await open({ signed_in: true, local: false });
+  assert.ok(!signed.elements.settings.open, 'configured installations open on search');
   assert.ok(!signed.elements.workspace.hidden && !signed.elements['btn-logout'].hidden);
   signed.elements.timing.open = true;
   await signed.elements.timing.ontoggle();

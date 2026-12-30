@@ -43,6 +43,18 @@ fn healthcheck(cfg: &AppConfig) -> i32 {
 async fn main() -> Result<()> {
     let mut cfg = AppConfig::load()?;
 
+    if std::env::args().any(|a| a == "--check-storage") {
+        let user = config::run_as().unwrap_or_else(|| "configured UID:GID".into());
+        for path in [&cfg.config_dir, &cfg.download_dir] {
+            storage::check_mount(path).with_context(|| format!(
+                "Saverr user {user} needs write access to {}. Check the host directory owner and PUID/PGID in .env.",
+                path.display()
+            ))?;
+        }
+        println!("Saverr storage is writable by {user}.");
+        return Ok(());
+    }
+
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(healthcheck(&cfg));
     }

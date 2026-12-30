@@ -204,7 +204,7 @@ fn permission_hint(dir: &Path) -> String {
     match current_ids() {
         Some((uid, gid)) => format!(
             "Saverr is running as user {uid}:{gid}, which must be allowed to write to {d}. \
-             Fix the folder you mounted there on the host (for example `sudo chown -R {uid}:{gid} ./config`), \
+             Fix the folder you mounted there on the host (for example `sudo chown {uid}:{gid} ./config`), \
              or set PUID and PGID in .env to the owner of that folder.",
             d = dir.display()
         ),

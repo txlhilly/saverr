@@ -1,10 +1,47 @@
+x-runtime: &runtime
+  image: saverr:${SAVERR_VERSION:-latest}
+  user: "${PUID:-1000}:${PGID:-1000}"
+  read_only: true
+  tmpfs: ["/tmp"]
+  cap_drop: [ALL]
+  security_opt:
+    - no-new-privileges:true
+  # Create these host folders as your own user before starting Compose.
+  volumes:
+    - type: bind
+      source: ./config
+      target: /config
+      bind:
+        create_host_path: false
+    - type: bind
+      source: "${DOWNLOAD_DIR:-./downloads}"
+      target: /downloads
+      bind:
+        create_host_path: false
+    # Optional separate media mount. Create the host directory first.
+    # - type: bind
+    #   source: /srv/media/movies
+    #   target: /downloads/movies
+    #   bind:
+    #     create_host_path: false
+
 services:
+  storage-check:
+    <<: *runtime
+    # Use the same local image that Compose builds for saverr.
+    pull_policy: never
+    command: ["--check-storage"]
+    restart: "no"
+    network_mode: none
+    healthcheck:
+      disable: true
   saverr:
+    <<: *runtime
     build: .
     container_name: saverr
-    image: saverr:${SAVERR_VERSION:-latest}
-    # Run as your own user so downloaded files are owned by you. Find yours with `id -u` / `id -g`.
-    user: "${PUID:-1000}:${PGID:-1000}"
+    depends_on:
+      storage-check:
+        condition: service_completed_successfully
     environment:
       # Leave empty for account creation in Saverr. External credentials override the saved account.
       SAVERR_USER: "${SAVERR_USER:-}"
@@ -15,20 +52,6 @@ services:
       # RUST_LOG: debug
     ports:
       - "9393:9393"
-    volumes:
-      - ./config:/config                         # settings.json (Plex tokens) and saverrLog.txt
-      - ${DOWNLOAD_DIR:-./downloads}:/downloads  # default folder: where media is saved
-      # Finished downloads are saved in /downloads/movies, /downloads/tv-shows and /downloads/albums
-      # (created automatically); unfinished files wait in /downloads/incomplete. Nothing more is needed.
-      #
-      # OPTIONAL: to put one media type on a different disk or host folder (for example the folder Radarr
-      # or Sonarr watches), uncomment a line and change the part BEFORE the colon to your host folder.
-      # Keep the part after the colon exactly as shown.
-      # - /srv/media/movies:/downloads/movies
-      # - /srv/media/tv-shows:/downloads/tv-shows
-      # - /srv/media/albums:/downloads/albums
-      # (If such a folder is a separate volume from /downloads, finished files are copied across instead
-      # of renamed, which takes longer for very large files.)
     restart: unless-stopped
     # Give a running download time to pause and flush its partial file when the container stops.
     stop_grace_period: 15s
@@ -37,8 +60,3 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
-    read_only: true
-    tmpfs: ["/tmp"]
-    cap_drop: [ALL]
-    security_opt:
-      - no-new-privileges:true

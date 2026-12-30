@@ -502,7 +502,7 @@ async function openSettings() {
   $('timing').open = false;
   $('timing-status').textContent = '';
   try { await loadSettings(); } catch (e) { status($('test-status'), e.message, 'bad'); }
-  $('settings').showModal();
+  if (!$('settings').open) $('settings').showModal();
 }
 
 let pinTimer = null;
@@ -672,7 +672,10 @@ async function startWorkspace() {
 
   try {
     const s = await api('/status');
-    if (!s.configured) showBanner(s.message, false);
+    if (!s.configured) {
+      showBanner(s.message, false);
+      await openSettings();
+    }
   } catch (e) { showBanner(e.message, true); }
 
   // Pick up a download that is already running (for example after a page refresh).
