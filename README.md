@@ -8,11 +8,13 @@ A portable rewrite of [ninthwalker/saverr](https://github.com/ninthwalker/saverr
 ## Quick start
 
 ```bash
-cp example.env .env        # optional: login for the web UI, your user id, and the host download folder
+cp example.env .env        # optional host settings and external credentials
 docker compose up -d --build
 ```
 
-Nothing in `.env` is required. Open <http://localhost:9393>, click the gear icon, then:
+Open <http://localhost:9393> or your server's local IP address on port 9393. Create your Saverr account with a password of at least 12 characters. Leave **Skip sign-in on my local network** unchecked to require sign-in everywhere. If you already set credentials in Docker, sign in with those instead.
+
+Click the gear icon to connect Plex.
 
 1. **Link with Plex**: opens plex.tv, you approve, done. No password is typed into Saverr. (Or paste an account token under "Use a token instead".)
 2. **List Servers**, pick one, **Use**. (Or enter `host:port` manually.)
@@ -58,21 +60,48 @@ In Saverr, open Settings and expand **Folders per media type**. Each box already
 
 ## Configuration
 
-Everything is set in `.env` (copy `example.env`) or `docker-compose.yml`. All of it is optional:
+Docker settings are optional. Use `.env` (copy `example.env`) or `docker-compose.yml`.
 
 | Variable | Default | Purpose |
 |---|---|---|
 | `DOWNLOAD_DIR` | `./downloads` | Folder on your server that is mounted at `/downloads` |
-| `SAVERR_USER` + `SAVERR_PASSWORD` | empty | Require a login for the web UI. Set both or neither |
+| `SAVERR_USER` + `SAVERR_PASSWORD` | empty | Manage the account externally and require sign-in everywhere. Leave empty for in-app setup. |
+| `SAVERR_USER_FILE` + `SAVERR_PASSWORD_FILE` | empty | Paths inside the container to username and password files. Choose one source per field. |
 | `PUID` / `PGID` | `1000` / `1000` | The host user the container runs as, so files are owned by you (`id -u`, `id -g`) |
 | `SAVERR_VERSION` | `latest` | Docker image tag |
 
 To change the web UI port, edit `ports:` in `docker-compose.yml` (the number before the colon). The app always listens on 9393 inside the container, keeps its settings in `/config`, and saves to `/downloads`; those are fixed. To see more detail in the logs, uncomment `RUST_LOG: debug` in the compose file and run `docker compose logs -f saverr`.
 
+## Saverr sign-in
+
+Saverr has one account, separate from Plex. The first device to finish setup on your local network creates that account. Complete setup promptly on a trusted network. Upgrades from password-free builds also start here. Existing Plex settings are preserved.
+
+- **In-app setup** stores the username, salt, password hash and local sign-in preference in `/config/auth.json`. Keep this file private. A damaged file blocks startup instead of reopening setup.
+- **External credentials** skip setup, override any saved account and always require login. They work for unattended installs and recovery. Removing the override restores your previous in-app account and its local sign-in preference. Without a saved account, setup opens again.
+- **Reset** an in-app password or change the local sign-in preference by stopping Saverr, moving `auth.json` to a private backup outside the mounted folder and restarting on a trusted network. Complete setup again. Keep `settings.json` in place.
+- **Sessions** expire after 12 hours or when Saverr restarts. Sign out to end a session immediately. A sign-in form alone does not encrypt traffic. Use HTTPS for remote access and keep the original Host header when proxying.
+
+### Docker secrets
+
+For example, add the following to the existing Compose configuration. Store the password in `./secrets/saverr_password`, readable by the container user. Leave `SAVERR_PASSWORD` empty. The username can also come from a mounted file using `SAVERR_USER_FILE`.
+
+```yaml
+services:
+  saverr:
+    environment:
+      SAVERR_USER: owner
+      SAVERR_PASSWORD_FILE: /run/secrets/saverr_password
+    secrets:
+      - saverr_password
+secrets:
+  saverr_password:
+    file: ./secrets/saverr_password
+```
+
 ## Security
 
-- **No login by default.** Saverr works out of the box without a login, and shows a warning banner while none is set. Anyone who can open the page can browse your Plex library and write files to your download folder, so keep the port on your home network, or set `SAVERR_USER` and `SAVERR_PASSWORD`. Basic auth is sent in clear text over plain HTTP, so put it behind HTTPS (a reverse proxy) if it is reachable from outside.
-- **Protection while no login is set.** Websites you visit cannot drive a Saverr on your network: every state-changing request must carry a custom header and, if the browser sends an `Origin`, it must match; and requests are refused unless the address in the browser is an IP address, `localhost`, a single-word name (`optiplex`) or ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa` or `.localdomain` (this stops DNS-rebinding attacks). **If you reach Saverr through your own domain name (a reverse proxy), set `SAVERR_USER` and `SAVERR_PASSWORD`**; once a login is set, the address restriction is lifted.
+- **Local sign-in bypass** is off by default. Enabling it gives devices with a private, link-local or loopback source address and a local Host full access, including settings and downloads. Saverr does not use forwarded IPs to grant access. Recognized proxy headers disable bypass. A proxy or gateway can hide the real client address. Keep bypass off if you use one or cannot verify that client addresses are preserved.
+- **Request protections** include an HTTP-only, SameSite Strict session cookie, a custom header for changes, and a matching Host check when Origin is present. Browser sign-ins over HTTPS also set the Secure cookie flag.
 - **Tokens.** Plex tokens are never sent to the browser and are stored in `settings.json` (owner-only). Pointing Saverr at a different server requires entering that server's own token in the same step, so a token saved for one server is never sent to an address you typed in. Redirects to a different host or port are not followed, so Plex tokens cannot be forwarded elsewhere. Error messages shown in the browser are short; detail goes to the log.
 - **HTTPS to Plex.** Saverr verifies certificates by default. Only enable **Allow self-signed certificates** if you trust the network and understand that this disables certificate verification. Changing the server address clears the exception. Older configurations without an explicit preference now verify certificates.
 - **Hardening.** Part paths from Plex are validated (no `..`, no encoded dots or slashes), file names are sanitised, JSON answers from Plex are capped at 64 MiB, the container runs as a non-root user with a read-only root filesystem and no capabilities, and the page is served with a strict Content-Security-Policy.
@@ -81,7 +110,7 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 
 At the end of a transfer, **Finalizing download** means Saverr is flushing, syncing and verifying the file before publishing it. Pause and Cancel are unavailable during this step. A separate destination mount may also show **Moving to final folder** while the file is copied.
 
-Run `docker compose logs -f saverr` at the default log level. Each successful file produces a `download timing` line. Times are in milliseconds. The optional error log in Settings is separate.
+Open **Settings → Download diagnostics → Copy report** after the file completes and before starting the next download. The report stays in memory for the current job, includes no filenames or tokens, and clears on restart. You can also run `docker compose logs -f saverr` at the default log level. Each successful file produces a `download timing` line. Times are in milliseconds. The optional error log in Settings is separate.
 
 | Field | What it measures |
 |---|---|
@@ -135,7 +164,9 @@ Not carried over: the original's artist code path contained unused leftovers (`$
 cargo test                                            # unit tests
 cargo build --release --features dev-overrides        # testing build, see below
 python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode
-python3 tests/security_test.py target/release/saverr  # no-login protections, shutdown/resume
+python3 tests/security_test.py target/release/saverr  # account setup, local access, shutdown/resume
+node tests/access_ui.js                              # simulated sign-in and diagnostics
+node tests/finalizing_ui.js                          # simulated completion states
 ```
 
 `tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files) with hostile and failing modes: cross-host redirects (it records what a second listener receives), oversized JSON, `..` and `%2e%2e` part keys, a wrong `Content-Range`, dropped and stalled connections, HTTP 500, and a size that disagrees with the metadata. `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
@@ -143,6 +174,8 @@ python3 tests/security_test.py target/release/saverr  # no-login protections, sh
 The `dev-overrides` cargo feature exists only so the tests can point the app at temporary folders, another port and the mock plex.tv. The normal build, including the Docker image, ignores those settings; it always uses `/config`, `/downloads` and port 9393.
 
 ### API (used by the UI)
+
+HTTP Basic authentication has been replaced by sessions. Check `GET /api/auth/session` for setup and sign-in state. Use `POST /api/auth/login` with JSON `{"username":"…","password":"…"}` and keep the returned cookie for later calls. Send `POST /api/auth/logout` to revoke it. Initial setup uses `POST /api/auth/setup` with the same fields and an optional `local_bypass` boolean. All POST requests, including login, require `X-Saverr-Request: 1`.
 
 `GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `POST /api/auth/pin/check {id, code}`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `POST /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`. Every request other than GET must send the header `X-Saverr-Request: 1` (the UI does; add it to scripts and curl).
 

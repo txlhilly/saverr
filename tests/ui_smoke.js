@@ -14,6 +14,8 @@ async function until(fn, ms = 15000) {
 }
 
 (async () => {
+  const session = await (await fetch(base + '/api/auth/session')).json();
+  if (!session.local) throw new Error('Complete setup on a disposable test instance with local bypass first');
   // Configure the server through the API first (the settings dialog needs showModal, absent in jsdom).
   await fetch(base + '/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Saverr-Request': '1' },
     body: JSON.stringify({ server: '127.0.0.1:32499', server_token: 'srvtoken' }) });
@@ -105,7 +107,7 @@ async function until(fn, ms = 15000) {
   check($('folders').querySelector('summary').textContent === 'Folders per media type' && !$('folders').open, 'collapsible "Folders per media type" section, closed while on defaults');
   check(/do not need to change anything/i.test($('folders').textContent), 'section says no input is required');
   check(!/incomplete/i.test($('settings').textContent), 'incomplete folder is not mentioned in the UI');
-  check(!$('open-warning').hidden && /No login is set/.test($('open-warning').textContent), 'warning banner shown while no login is configured');
+  check(!$('open-warning').hidden && /Local sign-in is disabled/.test($('open-warning').textContent), 'local bypass banner shown');
   check($('opt-insecure-row').hidden && !$('opt-ssl').checked, 'self-signed option hidden while HTTPS is off');
   $('opt-ssl').checked = true; change('opt-ssl');
   check(!$('opt-insecure-row').hidden, 'self-signed option appears when HTTPS is ticked');

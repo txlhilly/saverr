@@ -7,7 +7,6 @@ temporary folders, another port and the mock plex.tv (the normal build ignores t
     cargo build --release --features dev-overrides
     python3 tests/smoke_test.py target/release/saverr
 """
-import base64
 import hashlib
 import json
 import os
@@ -23,7 +22,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 BIN = sys.argv[1] if len(sys.argv) > 1 else "saverr"
 MOCK_PORT, APP_PORT = 32499, 18080
 BASE = f"http://127.0.0.1:{APP_PORT}"
-AUTH = "Basic " + base64.b64encode(b"admin:s3cret").decode()
+AUTH = ""
 
 tmp = tempfile.mkdtemp(prefix="saverr-smoke-")
 CFG, DL = os.path.join(tmp, "config"), os.path.join(tmp, "downloads")
@@ -46,7 +45,7 @@ def call(method, path, body=None, auth=True, raw=False):
     if method != "GET":
         req.add_header("X-Saverr-Request", "1")  # required on every state-changing request
     if auth:
-        req.add_header("Authorization", AUTH)
+        req.add_header("Cookie", AUTH)
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             payload = r.read()
@@ -65,7 +64,7 @@ def call_raw(method, path, body=None, csrf=True, origin=None):
     """Like call() but lets a test leave out the CSRF header or add an Origin."""
     req = urllib.request.Request(BASE + path, data=json.dumps(body).encode(), method=method)
     req.add_header("Content-Type", "application/json")
-    req.add_header("Authorization", AUTH)
+    req.add_header("Cookie", AUTH)
     if csrf:
         req.add_header("X-Saverr-Request", "1")
     if origin:
@@ -106,6 +105,7 @@ def tree():
 
 
 def main():
+    global AUTH
     env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
                SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}",
                SAVERR_USER="admin", SAVERR_PASSWORD="s3cret", RUST_LOG="warn",
@@ -116,6 +116,8 @@ def main():
         json.dump({"movie_path": "", "show_path": "", "artist_path": "", "client_id": "legacy"}, f)
     procs.append(subprocess.Popen([sys.executable, os.path.join(HERE, "mock_plex.py"), str(MOCK_PORT)],
                                   stdout=subprocess.DEVNULL))
+    env.pop("SAVERR_USER_FILE", None)
+    env.pop("SAVERR_PASSWORD_FILE", None)
     procs.append(subprocess.Popen([BIN], env=env))
     for url in (f"http://127.0.0.1:{MOCK_PORT}/__stats", f"{BASE}/healthz"):
         for _ in range(100):
@@ -128,6 +130,17 @@ def main():
             raise RuntimeError(f"{url} did not come up (was the binary built with --features dev-overrides?)")
 
     print("[auth & static]")
+    creds = {"username": "admin", "password": "s3cret"}
+    check(call("GET", "/", auth=False)[0] == 200, "sign-in page is public")
+    check(call("GET", "/api/status", auth=False)[2].get("WWW-Authenticate") is None, "no browser login prompt")
+    check(call("POST", "/api/auth/login", dict(creds, password="wrong"), auth=False)[0] == 401, "incorrect password refused")
+    code, _, hdr = call("POST", "/api/auth/login", creds, auth=False)
+    check(code == 200 and "HttpOnly" in hdr["Set-Cookie"] and "SameSite=Strict" in hdr["Set-Cookie"], "session cookie issued")
+    AUTH = hdr["Set-Cookie"].split(";")[0]
+    check(call("GET", "/api/status")[0] == 200, "session permits API access")
+    check(call("POST", "/api/auth/logout", {})[0] == 200, "logout accepted")
+    check(call("GET", "/api/status")[0] == 401, "logged-out session rejected")
+    AUTH = call("POST", "/api/auth/login", creds, auth=False)[2]["Set-Cookie"].split(";")[0]
     check(call("GET", "/api/status", auth=False)[0] == 401, "API requires login when SAVERR_USER is set")
     check(call("GET", "/healthz", auth=False)[0] == 200, "/healthz is open")
     code, body, hdr = call("GET", "/", raw=True)
@@ -136,7 +149,7 @@ def main():
     c, b, h = call("GET", "/app.js", raw=True)
     etag = h.get("ETag")
     check(c == 200 and etag and h.get("Cache-Control") == "no-cache", f"static assets revalidate (ETag {etag}, {h.get('Cache-Control')})")
-    req = urllib.request.Request(BASE + "/app.js", headers={"Authorization": AUTH, "If-None-Match": etag})
+    req = urllib.request.Request(BASE + "/app.js", headers={"Cookie": AUTH, "If-None-Match": etag})
     try:
         urllib.request.urlopen(req, timeout=5)
         not_modified = False

@@ -6,9 +6,12 @@ services:
     # Run as your own user so downloaded files are owned by you. Find yours with `id -u` / `id -g`.
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
-      # Strongly recommended: require a login for the web UI. Leave both empty to disable.
+      # Leave empty for account creation in Saverr. External credentials override the saved account.
       SAVERR_USER: "${SAVERR_USER:-}"
       SAVERR_PASSWORD: "${SAVERR_PASSWORD:-}"
+      SAVERR_USER_FILE: "${SAVERR_USER_FILE:-}"
+      SAVERR_PASSWORD_FILE: "${SAVERR_PASSWORD_FILE:-}"
+      # For Docker secrets, see the README for mounts under /run/secrets.
       # RUST_LOG: debug
     ports:
       - "9393:9393"

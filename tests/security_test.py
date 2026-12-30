@@ -68,11 +68,14 @@ def expected(key, size):
     return (seed * (size // len(seed) + 1))[:size]
 
 
-def start_app():
+def start_app(**overrides):
     env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
                SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}", RUST_LOG="warn")
     env.pop("SAVERR_USER", None)
     env.pop("SAVERR_PASSWORD", None)
+    env.pop("SAVERR_USER_FILE", None)
+    env.pop("SAVERR_PASSWORD_FILE", None)
+    env.update(overrides)
     p = subprocess.Popen([BIN], env=env)
     procs.append(p)
     for _ in range(100):
@@ -111,9 +114,20 @@ def main():
 
     print("[startup recovery]")
     check(os.path.exists(os.path.join(CFG, "settings.json.bak")), "corrupt settings.json moved to settings.json.bak")
-    check(req("GET", "/api/status")[0] == 200, "app started with defaults")
+    check(req("GET", "/api/status")[0] == 401, "first run protects application data")
+    check(req("GET", "/api/auth/session")[1]["can_setup"], "direct local setup available")
+    credentials = {"username": "owner", "password": "test only passphrase", "local_bypass": True}
+    check(post("/api/auth/setup", credentials, headers={"Forwarded": "for=127.0.0.1"})[0] == 403, "forwarded setup refused")
+    check(req("POST", "/api/auth/setup", credentials)[0] == 403, "setup requires CSRF header")
+    check(post("/api/auth/setup", dict(credentials, password="short"))[0] == 400, "short password refused")
+    check(post("/api/auth/setup", credentials)[0] == 200, "account created")
+    check(post("/api/auth/setup", credentials)[0] == 409, "cannot replace existing account")
+    check(req("GET", "/api/status")[0] == 200, "direct local bypass enabled")
+    check(req("GET", "/api/status", headers={"X-Forwarded-For": "192.168.0.1"})[0] == 401, "forwarded traffic requires login")
+    with open(os.path.join(CFG, "auth.json")) as f:
+        check(credentials["password"] not in f.read(), "no plaintext password in saved account")
     if os.name == "posix":
-        for filename in ("settings.json", "settings.json.bak"):
+        for filename in ("settings.json", "settings.json.bak", "auth.json"):
             check(os.stat(os.path.join(CFG, filename)).st_mode & 0o777 == 0o600, filename + " is owner-only")
         os.symlink(CFG, os.path.join(DL, "alias"))
         check(post("/api/settings", {"movie_path": "alias/sub"})[0] == 400, "symlinked folder refused")
@@ -125,9 +139,8 @@ def main():
         check(req("GET", "/api/status", host=host)[0] == 200, f"Host {host} accepted")
     for host in ("evil.example.com", f"evil.example.com:{APP_PORT}", "192.168.1.20.evil.com", "a.b.c.d.example"):
         code, body, _ = req("GET", "/api/status", host=host)
-        check(code == 403, f"Host {host} refused (DNS rebinding) -> {code}")
-    check(req("GET", "/", host="evil.example.com")[0] == 403, "the UI page itself is refused for a foreign Host")
-    check(b"SAVERR_USER" in req("GET", "/api/status", host="evil.example.com")[1], "the refusal explains how to use a custom domain")
+        check(code == 401, f"Host {host} requires login -> {code}")
+    check(not req("GET", "/api/auth/session", host="evil.example.com")[1]["local"], "custom domains cannot bypass login")
 
     print("[CSRF (no login)]")
     pin = {"id": 555, "code": "ABCD1234"}
@@ -146,7 +159,7 @@ def main():
     check(r.getheader("Access-Control-Allow-Origin") is None, "no CORS headers: a pre-flight from another site cannot succeed")
     r.read()
     _, s, _ = req("GET", "/api/settings")
-    check(s["login_enabled"] is False, "UI is told no login is set (it shows the warning banner)")
+    check(s["login_enabled"] and req("GET", "/api/auth/session")[1]["local"], "account exists with local bypass")
 
     print("[token never sent to another server]")
     code, body, _ = post("/api/settings", {"server": "10.99.99.99:32400"})
@@ -186,6 +199,8 @@ def main():
     with open(part, "rb") as f:
         check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000)[:size_at_stop], "partial content is a correct prefix of the file")
     app = start_app()
+    check(not req("GET", "/api/auth/session")[1]["setup"], "saved account survives restart")
+    check(post("/api/auth/login", credentials)[0] == 200, "saved password works after restart")
     post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
     j = wait_job()
     check(j["state"] == "completed", f"download after restart completes ({j['state']} {j['message']})")
@@ -195,6 +210,25 @@ def main():
     check(size_at_stop in ranges, f"it resumed at byte {size_at_stop}")
     left = [os.path.join(r, f) for r, _, fs in os.walk(os.path.join(DL, "incomplete")) for f in fs]
     check(not left, f"no files left in incomplete/ afterwards {left}")
+    timing = j["timing"]
+    check(timing["resumed_at"] == size_at_stop and timing["finalize_ms"] >= timing["sync_ms"],
+          "diagnostics show the resumed offset and final sync time")
+    check(not timing["copied"], "same-volume transfer reported without a copy")
+
+    print("[mounted credentials]")
+    app.terminate()
+    app.wait(15)
+    user_path = os.path.join(tmp, "login-name")
+    pass_path = os.path.join(tmp, "login-password")
+    with open(user_path, "w") as f:
+        f.write("external\n")
+    with open(pass_path, "w") as f:
+        f.write("mounted password\n")
+    app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
+    check(req("GET", "/api/status")[0] == 401, "external credentials disable saved local bypass")
+    check(post("/api/auth/login", credentials)[0] == 401, "saved credentials suspended during override")
+    check(post("/api/auth/login", {"username": "external", "password": "mounted password"})[0] == 200,
+          "mounted credentials accepted without trailing newline")
 
     print(f"\n{checks - len(failures)}/{checks} checks passed")
 
