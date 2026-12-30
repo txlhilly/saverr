@@ -2,7 +2,7 @@ services:
   saverr:
     build: .
     container_name: saverr
-    image: ghcr.io/bjjnbbq-ninja/saverr:${SAVERR_VERSION:-latest}
+    image: ghcr.io/txlhilly/saverr:${SAVERR_VERSION:-latest}
     user: "${PUID:-1000}:${PGID:-1000}"
     environment:
       SAVERR_USER: "${SAVERR_USER:-}"

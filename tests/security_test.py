@@ -262,7 +262,9 @@ def main():
     print("[direct environment credentials override the UI account]")
     app.terminate()
     app.wait(15)
-    app = start_app(SAVERR_USER="environment", SAVERR_PASSWORD="replacement password")
+    switch_log = os.path.join(tmp, "switch.log")
+    with open(switch_log, "wb") as log:
+        app = start_app(stdout=log, RUST_LOG="info", SAVERR_USER="environment", SAVERR_PASSWORD="replacement password")
     check(req("GET", "/api/status")[0] == 401, "direct override ignores UI bypass")
     check(post("/api/auth/login", credentials)[0] == 401, "UI account suspended")
     code, _, hdr = post("/api/auth/login", {"username": "environment", "password": "replacement password"})
@@ -273,7 +275,8 @@ def main():
     check(post(route, change, headers=direct)[0] == 403, "UI password cannot change Docker bypass")
     app.terminate()
     app.wait(15)
-    app = start_app(SAVERR_USER="", SAVERR_PASSWORD="")
+    with open(switch_log, "ab") as log:
+        app = start_app(stdout=log, RUST_LOG="info", SAVERR_USER="", SAVERR_PASSWORD="")
     check(req("GET", "/api/settings")[1]["credential_source"] == "Saved Saverr account",
           "blank overrides restore saved account and bypass")
     check(post("/api/auth/login", credentials)[0] == 200, "saved credentials still work after removing override")
@@ -281,6 +284,11 @@ def main():
     print("[mounted credentials]")
     app.terminate()
     app.wait(15)
+    with open(switch_log, encoding="utf-8") as log:
+        logins = [line for line in log if 'action="login"' in line]
+    check(len(logins) == 3 and all('source="Docker credentials"' in line for line in logins[:2])
+          and 'source="Saved Saverr account"' in logins[2],
+          "failed and successful logins identify the active credential source across restarts")
     user_path = os.path.join(tmp, "login-name")
     pass_path = os.path.join(tmp, "login-password")
     with open(user_path, "w") as f:
@@ -322,6 +330,8 @@ def main():
           zip(changes, ("true", "false", "true"))), "only effective bypass changes logged")
     check(sum('action="logout"' in line for line in events) == 1, "only active sign out logged")
     check(all("ip=127.0.0.1" in line for line in events), "audit entries include the peer IP")
+    check(all('source="Docker credentials"' in line for line in events), "audit entries identify mounted credentials")
+    check(all('via="settings"' in line for line in changes), "bypass changes identify where they were made")
     check(len(attempts) == 5, "one log entry per login attempt")
     for line, status in zip(attempts, (403, 422, 401, 200, 200)):
         outcome = "success" if status == 200 else "failure"

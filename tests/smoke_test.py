@@ -156,7 +156,7 @@ def main():
     except urllib.error.HTTPError as e:
         not_modified = e.code == 304
     check(not_modified, "unchanged asset answered with 304")
-    check(b"bjjnbbq-ninja/saverr" in call("GET", "/", raw=True)[1], "Help link points at this project")
+    check(b"txlhilly/saverr" in call("GET", "/", raw=True)[1], "Help link points at this project")
     for img in ("plex-logo.png", "loading.png", "settings.png", "favicon.ico"):
         c, b, h = call("GET", "/img/" + img, raw=True)
         check(c == 200 and len(b) > 100, f"image served: {img} ({h.get('Content-Type')})")

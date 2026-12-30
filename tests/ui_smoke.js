@@ -115,7 +115,7 @@ async function until(fn, ms = 15000) {
   await sleep(200);
   check(/Use HTTPS/.test($('opt-ssl').parentElement.textContent) && !/SSL required/.test($('settings').textContent), 'HTTPS option labelled clearly');
   check(/Log errors to a file/.test($('opt-log').parentElement.textContent), 'log option labelled clearly');
-  check($('settings').querySelector('footer a').href === 'https://github.com/bjjnbbq-ninja/saverr', 'Help link points at this project');
+  check($('settings').querySelector('footer a').href === 'https://github.com/txlhilly/saverr', 'Help link points at this project');
   $('manual-server').value = '10.9.9.9:32400'; $('manual-token').value = '';
   click('btn-manual');
   check(await until(() => /access token/i.test($('server-status').textContent)), 'manual server needs its own token: ' + $('server-status').textContent);

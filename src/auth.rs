@@ -249,7 +249,7 @@ async fn authenticate(st: AppState, ip: IpAddr, headers: HeaderMap, input: Crede
         let account = Account::new(user, &input.password, input.local_bypass);
         save_private(&dir.join("auth.json"), &serde_json::to_vec(&account)?, true)?;
         store.account.get_or_init(|| account);
-        log_local_access(ip, input.local_bypass, "setup");
+        log_local_access(ip, input.local_bypass, store.source(), "setup");
         Ok(true)
     }).await;
     match result {
@@ -274,8 +274,8 @@ pub struct AccessChange {
     local_bypass: bool,
 }
 
-fn log_local_access(ip: IpAddr, enabled: bool, source: &'static str) {
-    tracing::info!(action = "local_bypass", ip = %ip.to_canonical(), enabled, source, "local sign-in preference");
+fn log_local_access(ip: IpAddr, enabled: bool, source: &'static str, via: &'static str) {
+    tracing::info!(action = "local_bypass", ip = %ip.to_canonical(), enabled, source, via, "local sign-in preference");
 }
 
 pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -309,7 +309,7 @@ pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): Connec
         let mut current = account.local_bypass.write().unwrap();
         if *current != enabled {
             *current = enabled;
-            log_local_access(peer.ip(), enabled, "settings");
+            log_local_access(peer.ip(), enabled, auth.source(), "settings");
         }
         Ok(true)
     }).await;
@@ -330,7 +330,7 @@ pub async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<S
             let session = sessions.remove(index).unwrap();
             drop(sessions);
             if session.issued.elapsed().as_secs() < SESSION_SECS {
-                tracing::info!(action = "logout", ip = %peer.ip().to_canonical(), "signed out");
+                tracing::info!(action = "logout", ip = %peer.ip().to_canonical(), source = st.auth.source(), "signed out");
             }
         }
     }
@@ -404,7 +404,8 @@ pub async fn request_guard(State(st): State<AppState>, req: Request, next: Next)
 }
 
 // Run outside request_guard so blocked requests and JSON rejections are counted too.
-pub async fn log_attempt(ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+pub async fn log_attempt(State(auth): State<Arc<Auth>>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                         req: Request, next: Next) -> Response {
     let action = match (req.method().as_str(), req.uri().path()) {
         ("POST", "/api/auth/login") => "login",
         ("POST", "/api/auth/setup") => "setup",
@@ -413,10 +414,11 @@ pub async fn log_attempt(ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Reques
     let response = next.run(req).await;
     let ip = peer.ip().to_canonical();
     let status = response.status().as_u16();
+    let source = auth.source();
     if response.status().is_success() {
-        tracing::info!(action, %ip, status, outcome = "success", "authentication attempt");
+        tracing::info!(action, %ip, source, status, outcome = "success", "authentication attempt");
     } else {
-        tracing::warn!(action, %ip, status, outcome = "failure", "authentication attempt");
+        tracing::warn!(action, %ip, source, status, outcome = "failure", "authentication attempt");
     }
     response
 }
