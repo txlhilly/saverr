@@ -18,6 +18,7 @@ use crate::plex::{MediaType, PlexServer, PlexTv, Scope, VERSION};
 
 #[derive(Clone)]
 pub struct AppState {
+    pub auth: Arc<crate::auth::Auth>,
     pub cfg: Arc<AppConfig>,
     pub settings: Arc<SettingsStore>,
     pub downloads: Arc<DownloadManager>,
@@ -88,13 +89,17 @@ pub fn router(state: AppState) -> Router {
         .route("/download/status", get(download_status))
         .route("/download/pause", post(download_pause))
         .route("/download/resume", post(download_resume))
-        .route("/download/cancel", post(download_cancel));
+        .route("/download/cancel", post(download_cancel))
+        .route_layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::require_access))
+        .route("/auth/session", get(crate::auth::session))
+        .route("/auth/setup", post(crate::auth::setup))
+        .route("/auth/login", post(crate::auth::login))
+        .route("/auth/logout", post(crate::auth::logout));
 
     Router::new()
         .route("/healthz", get(|| async { "ok" }))
         .nest("/api", api)
         .fallback(static_file)
-        .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::basic_auth))
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::request_guard))
         .layer(axum::middleware::from_fn(crate::auth::security_headers))
         .with_state(state)
@@ -123,7 +128,7 @@ fn settings_json(st: &AppState) -> Value {
         "ssl": s.ssl,
         "allow_insecure": s.accept_invalid_certs(),
         "logging": s.logging,
-        "login_enabled": st.cfg.ui_user.is_some(),
+        "login_enabled": st.auth.configured(),
         "has_user_token": !s.user_token.is_empty(),
         "has_server_token": !s.server_token.is_empty(),
         "configured": s.is_configured(),

@@ -39,6 +39,10 @@ async function api(path, opts = {}) {
   }
   let data = null;
   try { data = await resp.json(); } catch (_) { /* non-JSON error body */ }
+  if (resp.status === 401 && !$('workspace').hidden) {
+    $('workspace').hidden = true;
+    location.reload();
+  }
   if (!resp.ok) throw new Error((data && data.error) || `Request failed (${resp.status})`);
   return data;
 }
@@ -418,13 +422,14 @@ async function loadSettings() {
   $('opt-insecure').checked = s.allow_insecure;
   $('opt-insecure-row').hidden = !s.ssl;
   $('opt-log').checked = s.logging;
-  $('open-warning').hidden = !!s.login_enabled;
   $('settings-version').textContent = `Ver. ${s.version}`;
   status($('link-status'), s.has_user_token ? 'Plex account linked' : 'Not linked', s.has_user_token ? 'ok' : '');
   return s;
 }
 
 async function openSettings() {
+  $('timing').open = false;
+  $('timing-status').textContent = '';
   try { await loadSettings(); } catch (e) { status($('test-status'), e.message, 'bad'); }
   $('settings').showModal();
 }
@@ -549,7 +554,7 @@ async function onSettingsClosed() {
 
 // ---------- init ----------
 
-async function init() {
+async function startWorkspace() {
   document.querySelectorAll('input[name="type"]').forEach((r) =>
     r.addEventListener('change', () => r.checked && selectType(r.value)));
   $('btn-search').addEventListener('click', doSearch);
@@ -589,6 +594,93 @@ async function init() {
     S.job = j;
     if (j.state !== 'idle') { renderJob(j); if (j.active) startPolling(); }
   } catch (_) { /* ignore */ }
+}
+
+async function init() {
+  const error = $('access-error');
+  $('access-retry').onclick = () => location.reload();
+  let session;
+  try {
+    session = await api('/auth/session');
+  } catch (e) {
+    $('access-title').textContent = 'Cannot connect to Saverr';
+    error.textContent = e.message;
+    $('access-retry').hidden = false;
+    return;
+  }
+  if (session.signed_in || session.local) {
+    $('access').hidden = true;
+    $('workspace').hidden = false;
+    $('open-warning').hidden = !session.local;
+    $('btn-logout').hidden = session.local || !session.signed_in;
+    $('btn-logout').onclick = async () => {
+      try {
+        await api('/auth/logout', { method: 'POST' });
+        location.reload();
+      } catch (e) { showBanner(e.message, true); }
+    };
+    $('timing').ontoggle = async () => {
+      if (!$('timing').open) return;
+      const report = $('timing-report');
+      report.value = 'Loading…';
+      $('timing-copy').disabled = true;
+      try {
+        const metrics = (await api('/download/status')).timing;
+        report.value = metrics ? JSON.stringify(metrics, null, 2) : 'No completed file in this job yet.';
+        $('timing-copy').disabled = !metrics;
+      } catch (e) { report.value = e.message; }
+    };
+    $('timing-copy').onclick = async () => {
+      const report = $('timing-report');
+      try {
+        await navigator.clipboard.writeText(report.value);
+        $('timing-status').textContent = 'Copied';
+      } catch (_) {
+        report.focus();
+        report.select();
+        $('timing-status').textContent = 'Report selected. Use Copy on your device.';
+      }
+    };
+    return startWorkspace();
+  }
+  const setup = session.setup;
+  $('access-title').textContent = setup ? 'Create your Saverr account' : 'Sign in to Saverr';
+  if (setup && !session.can_setup) {
+    $('access-note').textContent = 'Open Saverr directly from a device on your local network to finish setup.';
+    $('access-retry').hidden = false;
+    return;
+  }
+  $('access-note').textContent = setup
+    ? 'Choose a separate password for Saverr with at least 12 characters. You’ll link Plex after setup.'
+    : 'Use your Saverr username and password.';
+  $('access-form').hidden = false;
+  $('setup-fields').hidden = !setup;
+  $('access-confirm').disabled = !setup;
+  $('access-confirm').required = setup;
+  $('access-password').autocomplete = setup ? 'new-password' : 'current-password';
+  $('access-submit').textContent = setup ? 'Create account' : 'Sign in';
+  $('access-user').focus();
+  $('access-form').onsubmit = async (event) => {
+    event.preventDefault();
+    error.textContent = '';
+    const username = $('access-user').value.trim();
+    const password = $('access-password').value;
+    if (setup && password !== $('access-confirm').value) {
+      error.textContent = 'Passwords do not match.';
+      $('access-confirm').focus();
+      return;
+    }
+    $('access-submit').disabled = true;
+    try {
+      const body = { username, password };
+      if (setup) body.local_bypass = $('access-local').checked;
+      await api(setup ? '/auth/setup' : '/auth/login', { method: 'POST', body });
+      location.reload();
+    } catch (e) {
+      error.textContent = e.message;
+      $('access-submit').disabled = false;
+    }
+  };
 }
 
 init();

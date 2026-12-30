@@ -15,7 +15,7 @@ const PORT: u16 = 9393;
 const PLEX_TV_URL: &str = "https://plex.tv";
 
 /// Process-level configuration.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct AppConfig {
     pub bind: SocketAddr,
     pub config_dir: PathBuf,
@@ -49,12 +49,31 @@ fn env_nonempty(key: &str) -> Option<String> {
     std::env::var(key).ok().map(|v| v.trim().to_string()).filter(|v| !v.is_empty())
 }
 
+fn credential(key: &str) -> Result<Option<String>> {
+    let direct = match std::env::var(key) {
+        Ok(v) => Some(v).filter(|s| !s.is_empty()),
+        Err(std::env::VarError::NotPresent) => None,
+        Err(_) => bail!("{key} must contain valid UTF-8"),
+    };
+    let file_key = format!("{key}_FILE");
+    let Some(path) = env_nonempty(&file_key) else { return Ok(direct) };
+    if direct.is_some() { bail!("Choose either {key} or {file_key}, not both"); }
+    let raw = std::fs::read_to_string(path).with_context(|| format!("Cannot read {file_key}"))?;
+    let value = raw.trim_end_matches(['\r', '\n']);
+    if value.is_empty() { bail!("{file_key} contains an empty secret"); }
+    Ok(Some(value.to_owned()))
+}
+
 impl AppConfig {
     /// The only user-facing settings are the optional web UI login (`SAVERR_USER` / `SAVERR_PASSWORD`).
     /// Everything else is fixed for the Docker image.
     pub fn load() -> Result<Self> {
-        let ui_user = env_nonempty("SAVERR_USER");
-        let ui_pass = std::env::var("SAVERR_PASSWORD").ok().filter(|v| !v.is_empty());
+        let ui_user = credential("SAVERR_USER")?.map(|v| v.trim().to_owned());
+        let ui_pass = credential("SAVERR_PASSWORD")?;
+        if ui_user.as_deref() == Some("") { bail!("SAVERR_USER cannot be blank"); }
+        if ui_user.as_ref().is_some_and(|s| s.len() > 128) || ui_pass.as_ref().is_some_and(|s| s.len() > 1024) {
+            bail!("Saverr username and password must be at most 128 and 1024 bytes respectively");
+        }
         if ui_user.is_some() != ui_pass.is_some() {
             bail!("Set both SAVERR_USER and SAVERR_PASSWORD to enable login, or neither");
         }
@@ -207,7 +226,7 @@ pub struct SettingsStore {
     inner: RwLock<Settings>,
 }
 
-fn private_file(path: &Path, create: bool) -> Result<std::fs::File> {
+pub(crate) fn private_file(path: &Path, create: bool) -> Result<std::fs::File> {
     let mut opts = std::fs::OpenOptions::new();
     opts.read(true).write(create).create_new(create);
     #[cfg(unix)]

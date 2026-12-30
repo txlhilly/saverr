@@ -76,6 +76,7 @@ pub struct Snapshot {
     pub speed_bps: u64,
     /// True while a finished file is being moved into its final folder.
     pub moving: bool,
+    pub timing: Option<serde_json::Value>,
     pub eta_secs: Option<u64>,
     pub elapsed_secs: u64,
 }
@@ -97,6 +98,7 @@ struct Inner {
     elapsed_final: Option<Duration>,
     speed: f64,
     moving: bool,
+    timing: Option<serde_json::Value>,
     sample: (Instant, u64),
 }
 
@@ -162,6 +164,7 @@ impl Job {
             percent: percent.min(100),
             speed_bps: i.speed as u64,
             moving: i.moving,
+            timing: i.timing.clone(),
             eta_secs,
             elapsed_secs: elapsed.as_secs(),
         }
@@ -272,6 +275,7 @@ impl DownloadManager {
                 percent: 0,
                 speed_bps: 0,
                 moving: false,
+                timing: None,
                 eta_secs: None,
                 elapsed_secs: 0,
             },
@@ -341,6 +345,7 @@ impl DownloadManager {
                 elapsed_final: None,
                 speed: 0.0,
                 moving: false,
+                timing: None,
                 sample: (now, 0),
             }),
             ctl: tx,
@@ -1101,19 +1106,20 @@ async fn download_file(
     let placement_end = Instant::now();
     let copied = result.with_context(|| format!("cannot save {}", task.dest.display()))?;
     let _ = tokio::fs::remove_file(meta_path(&part)).await;
-    tracing::info!(
-        bytes = written, resumed_at = start_offset,
-        transfer_ms = last_write.duration_since(transfer_start).as_millis() as u64,
-        space_checks = checks.count, space_check_ms = checks.elapsed.as_millis() as u64,
-        writeback_hints = hints, eof_wait_ms = eof_wait.as_millis() as u64,
-        flush_ms = sync_start.duration_since(finalize_start).as_millis() as u64,
-        sync_ms = sync_end.duration_since(sync_start).as_millis() as u64,
-        verify_ms = placement_start.duration_since(sync_end).as_millis() as u64,
-        copied = copied, placement_ms = placement_end.duration_since(placement_start).as_millis() as u64,
-        cleanup_ms = placement_end.elapsed().as_millis() as u64,
-        finalize_ms = finalize_start.elapsed().as_millis() as u64,
-        "download timing"
-    );
+    let timing = serde_json::json!({
+        "bytes": written, "resumed_at": start_offset,
+        "transfer_ms": last_write.duration_since(transfer_start).as_millis() as u64,
+        "space_checks": checks.count, "space_check_ms": checks.elapsed.as_millis() as u64,
+        "writeback_hints": hints, "eof_wait_ms": eof_wait.as_millis() as u64,
+        "flush_ms": sync_start.duration_since(finalize_start).as_millis() as u64,
+        "sync_ms": sync_end.duration_since(sync_start).as_millis() as u64,
+        "verify_ms": placement_start.duration_since(sync_end).as_millis() as u64,
+        "copied": copied, "placement_ms": placement_end.duration_since(placement_start).as_millis() as u64,
+        "cleanup_ms": placement_end.elapsed().as_millis() as u64,
+        "finalize_ms": finalize_start.elapsed().as_millis() as u64,
+    });
+    tracing::info!("download timing {timing}");
+    job.lock().timing = Some(timing);
     finish_file(job, written);
     Ok(FileOutcome::Done)
 }
@@ -1219,6 +1225,7 @@ mod tests {
                 elapsed_final: None,
                 speed: 0.0,
                 moving: false,
+                timing: None,
                 sample: (now, 0),
             }),
             ctl: tx,

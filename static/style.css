@@ -19,6 +19,19 @@ body {
 }
 
 .app { max-width: 620px; margin: 0 auto; padding: 16px; }
+.access { max-width: 440px; margin: clamp(20px, 9vh, 108px) auto; padding: 16px; }
+.access .card { padding: 24px; box-shadow: 0 8px 24px #0002; }
+.access .top { gap: 10px; border-bottom: 1px solid #646464; padding-bottom: 14px; }
+.access .logo { width: 48px; height: 48px; }
+.access h2 { font-size: 20px; margin: 20px 0 4px; }
+.access .field-label { font-size: 14px; margin-top: 14px; }
+.access input[type="text"], .access input[type="password"] { padding: 10px; font-size: 16px; }
+.access .check { margin-top: 18px; }
+.access button.primary { margin-top: 18px; width: 100%; padding: 11px; }
+#access-error { color: #ffaaaa; margin-bottom: 0; }
+#access-error:empty { display: none; }
+#btn-logout { color: var(--text); font: inherit; }
+#timing-report { width: 100%; color: var(--text); background: #282828; padding: 10px; resize: vertical; }
 
 .top { display: flex; align-items: center; gap: 16px; margin-bottom: 8px; }
 .top h1, .top h2 { margin: 0; color: var(--accent); font-size: 22px; flex: 1; }

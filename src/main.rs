@@ -41,7 +41,7 @@ fn healthcheck(cfg: &AppConfig) -> i32 {
 
 #[tokio::main(worker_threads = 2)]
 async fn main() -> Result<()> {
-    let cfg = AppConfig::load()?;
+    let mut cfg = AppConfig::load()?;
 
     if std::env::args().any(|a| a == "--healthcheck") {
         std::process::exit(healthcheck(&cfg));
@@ -57,8 +57,11 @@ async fn main() -> Result<()> {
         .init();
 
     let settings = Arc::new(SettingsStore::load(&cfg.config_dir)?);
+    let auth = Arc::new(auth::Auth::load(&mut cfg)?);
+    let mode = auth.mode();
     let logger = Arc::new(Logger::new(cfg.config_dir.clone(), settings.clone()));
     let state = AppState {
+        auth,
         pending_pin: Default::default(),
         tv: Arc::new(PlexTv::new(&cfg.plex_tv_url)),
         downloads: Arc::new(DownloadManager::new(logger.clone(), cfg.tuning.clone())),
@@ -93,13 +96,10 @@ async fn main() -> Result<()> {
         cfg.bind,
         cfg.config_dir.display(),
         cfg.download_dir.display(),
-        if cfg.ui_user.is_some() { "required" } else { "off" }
+        mode
     );
-    if cfg.ui_user.is_none() {
-        tracing::warn!("Web UI login is disabled. Set SAVERR_USER and SAVERR_PASSWORD, or keep this port off untrusted networks.");
-    }
 
-    axum::serve(listener, app)
+    axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
         .with_graceful_shutdown(async move {
             shutdown_signal().await;
             downloads.shutdown().await;

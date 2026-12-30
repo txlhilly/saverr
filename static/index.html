@@ -8,16 +8,43 @@
   <link rel="stylesheet" href="/style.css">
 </head>
 <body>
-<main class="app">
+<main id="access" class="access">
+  <section class="card" aria-labelledby="access-title">
+    <div class="top">
+      <img class="logo" src="/img/plex-logo.png" alt="" width="56" height="56">
+      <h1>Saverr</h1>
+    </div>
+    <h2 id="access-title">Connecting to Saverr…</h2>
+    <p id="access-note" class="muted"></p>
+    <form id="access-form" method="post" hidden>
+      <label class="field-label" for="access-user">Username</label>
+      <input id="access-user" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="128" required>
+      <label class="field-label" for="access-password">Password</label>
+      <input id="access-password" name="password" type="password" autocomplete="current-password" maxlength="1024" required>
+      <div id="setup-fields" hidden>
+        <label class="field-label" for="access-confirm">Confirm password</label>
+        <input id="access-confirm" type="password" autocomplete="new-password" maxlength="1024">
+        <label class="check"><input type="checkbox" id="access-local"> Skip sign-in on my local network</label>
+        <p class="muted">Anyone on your network could browse Plex, change settings and start downloads. Only use this on a trusted network without a proxy.</p>
+      </div>
+      <button id="access-submit" class="primary" type="submit">Sign in</button>
+    </form>
+    <p id="access-error" role="alert"></p>
+    <button id="access-retry" class="primary" type="button" hidden>Retry</button>
+    <noscript>Enable JavaScript to use Saverr.</noscript>
+  </section>
+</main>
+<main id="workspace" class="app" hidden>
   <header class="top">
     <img class="logo" src="/img/plex-logo.png" alt="" width="75" height="75">
     <h1>Saverr</h1>
+    <button id="btn-logout" class="icon-btn" type="button" hidden>Sign out</button>
     <button id="btn-settings" class="icon-btn" type="button" title="Settings" aria-label="Settings">
       <img src="/img/settings.png" alt="" width="25" height="25">
     </button>
   </header>
 
-  <p id="open-warning" class="open-warning" hidden>No login is set, so anyone who can reach this page can use it and see your Plex access. Keep it on your home network, or set <code>SAVERR_USER</code> and <code>SAVERR_PASSWORD</code>.</p>
+  <p id="open-warning" class="open-warning" hidden>Local sign-in is disabled. Devices on this network can access Saverr and your Plex library.</p>
 
   <section class="card" aria-label="Search">
     <fieldset class="types">
@@ -144,6 +171,13 @@
       <span id="test-status" class="status"></span>
     </div>
 
+    <details id="timing">
+      <summary>Download diagnostics</summary>
+      <label for="timing-report" class="field-label">Latest completed file in the current or most recent job (milliseconds)</label>
+      <textarea id="timing-report" rows="9" readonly></textarea>
+      <button id="timing-copy" type="button" class="primary">Copy report</button>
+      <span role="status" id="timing-status"></span>
+    </details>
     <footer class="dlg-foot">
       <a href="https://github.com/bjjnbbq-ninja/saverr" target="_blank" rel="noopener noreferrer">Help</a>
       <span id="settings-version" class="muted"></span>
