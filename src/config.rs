@@ -119,14 +119,14 @@ pub struct Settings {
     pub name: String,
     /// `host:port` of the Plex server (no scheme).
     pub server: String,
+    pub machine_id: String,
     /// Account token from plex.tv. Used to list servers.
     pub user_token: String,
     /// Per-server access token. Used for every request to the server.
     pub server_token: String,
     /// Connect to the server over HTTPS.
     pub ssl: bool,
-    /// Accept self-signed / mismatched certificates (less secure). `None` = setting written by an older
-    /// version, where "SSL required" also meant "ignore certificate errors"; that is kept until changed.
+    /// Only an explicit opt-in disables certificate verification.
     pub allow_insecure: Option<bool>,
     /// Append errors to `saverrLog.txt` in the config directory.
     pub logging: bool,
@@ -155,7 +155,7 @@ impl Settings {
 
     /// Whether certificate errors are ignored. Only meaningful over HTTPS.
     pub fn accept_invalid_certs(&self) -> bool {
-        self.ssl && self.allow_insecure.unwrap_or(true)
+        self.ssl && self.allow_insecure == Some(true)
     }
 
     pub fn base_url(&self) -> String {
@@ -207,25 +207,62 @@ pub struct SettingsStore {
     inner: RwLock<Settings>,
 }
 
+fn private_file(path: &Path, create: bool) -> Result<std::fs::File> {
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(create).create_new(create);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.open(path)?;
+    if !file.metadata()?.is_file() {
+        bail!("Expected a regular settings file at {}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        if file.metadata()?.nlink() != 1 {
+            bail!("Refusing hard-linked settings file {}", path.display());
+        }
+        if file.metadata()?.mode() & 0o777 != 0o600 {
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+            if file.metadata()?.mode() & 0o777 != 0o600 {
+                bail!("Cannot enforce owner-only access for {}", path.display());
+            }
+        }
+    }
+    Ok(file)
+}
+
 impl SettingsStore {
     pub fn load(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir).map_err(|e| anyhow::anyhow!("cannot create {}: {e}. {}", dir.display(), permission_hint(dir)))?;
         // Fail early, with advice, if we cannot write here (the usual cause of a restart loop).
-        let probe = dir.join(".write-test");
-        std::fs::write(&probe, b"ok")
+        let probe = dir.join(format!(".write-test-{}", uuid::Uuid::new_v4()));
+        private_file(&probe, true)
             .map_err(|e| anyhow::anyhow!("cannot write to {}: {e}. {}", dir.display(), permission_hint(dir)))?;
         let _ = std::fs::remove_file(&probe);
 
         let path = dir.join("settings.json");
-        let mut settings: Settings = if path.exists() {
-            let raw = std::fs::read(&path).with_context(|| format!("cannot read {}", path.display()))?;
-            match serde_json::from_slice(&raw) {
+        for name in ["settings.json.bak", "settings.json.tmp"] {
+            let previous = dir.join(name);
+            if previous.try_exists()? {
+                private_file(&previous, false)?;
+            }
+        }
+        let mut settings: Settings = if path.try_exists()? {
+            use std::io::Read;
+            let mut raw = Vec::new();
+            private_file(&path, false)?.read_to_end(&mut raw)
+                .with_context(|| format!("cannot read {}", path.display()))?;
+            match serde_json::from_slice(raw.as_slice()) {
                 Ok(s) => s,
                 Err(e) => {
                     // Do not refuse to start (and crash-loop) because of a damaged file: keep it for
                     // inspection and start with empty settings.
                     let bak = dir.join("settings.json.bak");
-                    let _ = std::fs::rename(&path, &bak);
+                    std::fs::rename(&path, &bak).context("cannot back up invalid settings")?;
                     tracing::warn!(
                         "{} could not be read ({e}). It was moved to {} and Saverr started with empty settings; \
                          set up Plex again in Settings.",
@@ -238,6 +275,13 @@ impl SettingsStore {
         } else {
             Settings::default()
         };
+        for folder in [&settings.movie_path, &settings.show_path, &settings.artist_path] {
+            if Path::new(folder).is_absolute() {
+                bail!("Saved media folders must be relative to the downloads directory");
+            }
+            crate::util::normalize_subdir(Path::new(DOWNLOAD_DIR), folder)
+                .map_err(|e| anyhow::anyhow!("Invalid saved media folder: {e}"))?;
+        }
         let needs_save = settings.client_id.is_empty();
         if needs_save {
             settings.client_id = uuid::Uuid::new_v4().to_string();
@@ -256,9 +300,13 @@ impl SettingsStore {
 
     /// Apply a change and persist it. Returns the new settings.
     pub fn update<F: FnOnce(&mut Settings)>(&self, f: F) -> Result<Settings> {
+        self.try_update(|s| { f(s); Ok(()) })
+    }
+
+    pub fn try_update<F: FnOnce(&mut Settings) -> Result<()>>(&self, f: F) -> Result<Settings> {
         let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
         let mut next = guard.clone();
-        f(&mut next);
+        f(&mut next)?;
         self.save(&next)?;
         *guard = next.clone();
         Ok(next)
@@ -269,17 +317,55 @@ impl SettingsStore {
     }
 
     fn save_now(&self, s: &Settings) -> Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(s)?)
-            .with_context(|| format!("cannot write {}", tmp.display()))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            // Contains Plex tokens: owner only.
-            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
+        use std::io::Write;
+        let tmp = self.path.with_extension(format!("json.{}.tmp", uuid::Uuid::new_v4()));
+        let mut file = private_file(&tmp, true).context("cannot create private settings file")?;
+        let result = (|| -> Result<()> {
+            file.write_all(&serde_json::to_vec_pretty(s)?)?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp, &self.path).context("cannot replace settings")?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = std::fs::remove_file(tmp);
         }
-        std::fs::rename(&tmp, &self.path).with_context(|| format!("cannot replace {}", self.path.display()))?;
-        Ok(())
+        result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fresh_and_legacy_https_verify_by_default() {
+        let mut s = Settings { ssl: true, ..Default::default() };
+        assert!(!s.accept_invalid_certs());
+        s.allow_insecure = Some(true);
+        assert!(s.accept_invalid_certs());
+        let old: Settings = serde_json::from_str(r#"{"ssl":true}"#).unwrap();
+        assert!(!old.accept_invalid_certs());
+    }
+
+    #[test]
+    fn rejected_update_changes_neither_memory_nor_disk() {
+        let dir = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        let store = SettingsStore::load(&dir).unwrap();
+        store.update(|s| {
+            s.server = "first".into();
+            s.server_token = "first-token".into();
+        }).unwrap();
+        let result = store.try_update(|s| {
+            s.server = "second".into();
+            bail!("missing replacement token")
+        });
+        assert!(result.is_err());
+        for s in [store.get(), SettingsStore::load(&dir).unwrap().get()] {
+            assert_eq!(s.server, "first");
+            assert_eq!(s.server_token, "first-token");
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
 

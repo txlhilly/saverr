@@ -49,10 +49,11 @@ In Saverr, open Settings and expand **Folders per media type**. Each box already
 - Missing folders are created automatically, as the same non-root user the container runs as, so they are owned by that user (mode 755). If a parent folder is not writable by that user you get a clear error.
 - TV and music downloads keep their layout, for example `/downloads/tv-shows/Show/Season 1/`.
 - Like SABnzbd, unfinished files are kept apart from finished ones (in `incomplete/`) and moved into the final folder only when complete, so Radarr, Sonarr or a media server only ever see finished files. If the final folder is a separate volume from `/downloads`, the file is copied across instead of renamed, which takes longer for very large files; the copy uses a temporary name so nothing half-written appears under the final name.
-- A stopped or crashed container keeps its `.part` files, and downloading the same item again resumes from them. A partial file is only resumed if it belongs to the same Plex item and size (a small `.part.meta` file next to it records that) and the server continues exactly where it stopped; otherwise Saverr starts that file over.
-- Network trouble (dropped connection, stalled transfer, HTTP 5xx) is retried automatically up to 3 times, resuming where it left off. If it still fails, the partial file is **kept** and the message says so. Only **Cancel** deletes partial files. Finished files are always kept.
-- Before it starts, Saverr checks there is enough free space (on the incomplete folder and, if it is a different volume, the destination) and fails with a clear message instead of filling the disk. A finished file is checked against the size Plex reported before it gets its final name.
-- If a single movie, episode or track would overwrite a file with the same name: the same file (same size) is skipped; a different file is saved as `name (2).ext`. Existing files are never overwritten.
+- Saverr resumes partial downloads when the server address, Plex server ID (when available), part key, known size and range response agree. It also checks the server's ETag or last-modified date when available. Older partial files without this information restart from zero.
+- Saverr retries interrupted transfers up to three times without progress. Making progress resets the retry count. Cancel removes the current partial file. Saverr can also discard stale, incompatible or invalid partial files.
+- On Linux, Saverr checks staging and destination capacity separately and keeps a 64 MiB reserve. It checks free space again during transfers and rejects data beyond the expected size. Items of unknown size cannot be fully budgeted in advance.
+- Single downloads skip an existing file of the same name and size or choose a numbered name for a different size. Bulk downloads skip existing files. If two items in a batch resolve to the same path, download them individually. If a file appears during a transfer, Saverr stops without replacing it.
+- Use real directories or Docker bind mounts for media folders. The Linux image rejects symbolic links in download paths. The destination filesystem must support exclusive rename or hard links.
 - Partial files older than 7 days are removed from `incomplete/` at startup.
 
 ## Configuration
@@ -73,7 +74,7 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 - **No login by default.** Saverr works out of the box without a login, and shows a warning banner while none is set. Anyone who can open the page can browse your Plex library and write files to your download folder, so keep the port on your home network, or set `SAVERR_USER` and `SAVERR_PASSWORD`. Basic auth is sent in clear text over plain HTTP, so put it behind HTTPS (a reverse proxy) if it is reachable from outside.
 - **Protection while no login is set.** Websites you visit cannot drive a Saverr on your network: every state-changing request must carry a custom header and, if the browser sends an `Origin`, it must match; and requests are refused unless the address in the browser is an IP address, `localhost`, a single-word name (`optiplex`) or ends in `.local`, `.lan`, `.home`, `.internal`, `.home.arpa` or `.localdomain` (this stops DNS-rebinding attacks). **If you reach Saverr through your own domain name (a reverse proxy), set `SAVERR_USER` and `SAVERR_PASSWORD`**; once a login is set, the address restriction is lifted.
 - **Tokens.** Plex tokens are never sent to the browser and are stored in `settings.json` (owner-only). Pointing Saverr at a different server requires entering that server's own token in the same step, so a token saved for one server is never sent to an address you typed in. Redirects to a different host or port are not followed, so Plex tokens cannot be forwarded elsewhere. Error messages shown in the browser are short; detail goes to the log.
-- **HTTPS to Plex.** "Use HTTPS" verifies the server's certificate. When you pick a server from the list Saverr uses the `*.plex.direct` address plex.tv provides, which has a valid certificate. If you run your own self-signed certificate, tick **Allow self-signed certificates (less secure)**. (Installs from before this option existed that had "SSL required" ticked keep accepting any certificate until you save the option explicitly.)
+- **HTTPS to Plex.** Saverr verifies certificates by default. Only enable **Allow self-signed certificates** if you trust the network and understand that this disables certificate verification. Changing the server address clears the exception. Older configurations without an explicit preference now verify certificates.
 - **Hardening.** Part paths from Plex are validated (no `..`, no encoded dots or slashes), file names are sanitised, JSON answers from Plex are capped at 64 MiB, the container runs as a non-root user with a read-only root filesystem and no capabilities, and the page is served with a strict Content-Security-Policy.
 
 ## Troubleshooting
@@ -114,8 +115,8 @@ Not carried over: the original's artist code path contained unused leftovers (`$
 ```bash
 cargo test                                            # unit tests
 cargo build --release --features dev-overrides        # testing build, see below
-python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode (142 checks)
-python3 tests/security_test.py target/release/saverr  # no-login protections, shutdown/resume (35 checks)
+python3 tests/smoke_test.py target/release/saverr     # end-to-end API test, login mode
+python3 tests/security_test.py target/release/saverr  # no-login protections, shutdown/resume
 ```
 
 `tests/mock_plex.py` is a small fake Plex Media Server + plex.tv (Range support, throttled "slow" files) with hostile and failing modes: cross-host redirects (it records what a second listener receives), oversized JSON, `..` and `%2e%2e` part keys, a wrong `Content-Range`, dropped and stalled connections, HTTP 500, and a size that disagrees with the metadata. `tests/ui_smoke.js` drives the real UI in jsdom against it (optional; needs `npm install jsdom`).
@@ -124,7 +125,7 @@ The `dev-overrides` cargo feature exists only so the tests can point the app at 
 
 ### API (used by the UI)
 
-`GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `GET /api/auth/pin/check`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `POST /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`. Every request other than GET must send the header `X-Saverr-Request: 1` (the UI does; add it to scripts and curl).
+`GET /api/status`, `GET|POST /api/settings`, `POST /api/auth/pin`, `POST /api/auth/pin/check {id, code}`, `POST /api/auth/token`, `GET /api/servers`, `POST /api/servers/select`, `POST /api/servers/test`, `GET /api/search?type=movie|show|artist&q=`, `GET /api/children?id=`, `GET /api/thumb?id=`, `POST /api/download {media_type, scope: item|season|all, id}`, `GET /api/download/status`, `POST /api/download/{pause,resume,cancel}`, `GET /healthz`. Every request other than GET must send the header `X-Saverr-Request: 1` (the UI does; add it to scripts and curl).
 
 ## Known limits
 

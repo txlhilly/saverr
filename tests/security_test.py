@@ -112,6 +112,13 @@ def main():
     print("[startup recovery]")
     check(os.path.exists(os.path.join(CFG, "settings.json.bak")), "corrupt settings.json moved to settings.json.bak")
     check(req("GET", "/api/status")[0] == 200, "app started with defaults")
+    if os.name == "posix":
+        for filename in ("settings.json", "settings.json.bak"):
+            check(os.stat(os.path.join(CFG, filename)).st_mode & 0o777 == 0o600, filename + " is owner-only")
+        os.symlink(CFG, os.path.join(DL, "alias"))
+        check(post("/api/settings", {"movie_path": "alias/sub"})[0] == 400, "symlinked folder refused")
+        check(not os.path.exists(os.path.join(CFG, "sub")), "nothing created through symlink")
+        os.unlink(os.path.join(DL, "alias"))
 
     print("[Host header allow-list (no login)]")
     for host in (f"127.0.0.1:{APP_PORT}", f"localhost:{APP_PORT}", "optiplex:9393", "nas.local", "192.168.1.20:9393", "[::1]:9393"):
@@ -123,6 +130,10 @@ def main():
     check(b"SAVERR_USER" in req("GET", "/api/status", host="evil.example.com")[1], "the refusal explains how to use a custom domain")
 
     print("[CSRF (no login)]")
+    pin = {"id": 555, "code": "ABCD1234"}
+    check(req("GET", "/api/auth/pin/check?id=555&code=ABCD1234")[0] in (404, 405), "GET cannot link an account")
+    check(req("POST", "/api/auth/pin/check", pin)[0] == 403, "PIN check requires CSRF header")
+    check(post("/api/auth/pin/check", pin)[0] == 400, "unsolicited PIN refused")
     check(req("POST", "/api/settings", {"logging": False})[0] == 403, "POST without the custom header refused")
     check(post("/api/settings", {"logging": False}, headers={"Origin": "http://evil.example.com"})[0] == 403, "foreign Origin refused")
     check(post("/api/settings", {"logging": False}, headers={"Origin": "null"})[0] == 403, "Origin: null refused")
@@ -141,6 +152,12 @@ def main():
     code, body, _ = post("/api/settings", {"server": "10.99.99.99:32400"})
     check(code == 400 and "token" in body["error"], f"new server without its own token refused ({body})")
     check(post("/api/settings", {"server": "10.99.99.99:32400", "server_token": ""})[0] == 400, "empty token counts as missing")
+    code, opts, _ = post("/api/settings", {"server": "https://localhost:32400", "server_token": "test"})
+    check(code == 200 and opts["ssl"] and not opts["allow_insecure"], "manual HTTPS verifies certificates")
+    post("/api/settings", {"allow_insecure": True})
+    code, opts, _ = post("/api/settings", {"server": "https://localhost:32401", "server_token": "test2"})
+    check(code == 200 and not opts["allow_insecure"], "changing server clears certificate exception")
+    post("/api/settings", {"ssl": False})
     code, s, _ = post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}", "server_token": "srvtoken"})
     check(code == 200 and s["configured"], "configuring with a token works")
     check(post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}", "ssl": False})[0] == 200, "editing options for the same server needs no token again")

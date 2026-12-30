@@ -23,6 +23,7 @@ pub struct AppState {
     pub downloads: Arc<DownloadManager>,
     pub tv: Arc<PlexTv>,
     pub logger: Arc<Logger>,
+    pub pending_pin: Arc<tokio::sync::Mutex<Option<(i64, String, std::time::Instant)>>>,
 }
 
 impl AppState {
@@ -75,7 +76,7 @@ pub fn router(state: AppState) -> Router {
         .route("/status", get(status))
         .route("/settings", get(get_settings).post(save_settings))
         .route("/auth/pin", post(pin_create))
-        .route("/auth/pin/check", get(pin_check))
+        .route("/auth/pin/check", post(pin_check))
         .route("/auth/token", post(save_token))
         .route("/servers", get(list_servers))
         .route("/servers/select", post(select_server))
@@ -187,16 +188,18 @@ fn incomplete_for(root: &std::path::Path, base: &std::path::Path) -> std::path::
 /// download is started, instead of failing when the finished file is moved into place.
 async fn make_dir(path: &std::path::Path) -> Result<(), String> {
     let who = crate::config::run_as().map(|u| format!(" (Saverr runs as user {u})")).unwrap_or_default();
-    tokio::fs::create_dir_all(path).await.map_err(|e| {
+    let dir = crate::config::blocking(|| crate::storage::Dir::open(path, true)).map_err(|e| {
         format!(
             "Could not create {}: {e}{who}. Make the parent folder writable by that user, e.g. on the host: sudo chown -R {} <your downloads folder>.",
             path.display(),
             crate::config::run_as().unwrap_or_else(|| "UID:GID".into())
         )
     })?;
-    let probe = path.join(format!(".saverr-write-test-{}", std::process::id()));
-    let wrote = tokio::fs::OpenOptions::new().write(true).create(true).truncate(true).open(&probe).await;
-    let _ = tokio::fs::remove_file(&probe).await;
+    let probe = dir.path.join(format!(".saverr-write-test-{}", uuid::Uuid::new_v4()));
+    let wrote = tokio::fs::OpenOptions::new().write(true).create_new(true).open(&probe).await;
+    if wrote.is_ok() {
+        let _ = tokio::fs::remove_file(&probe).await;
+    }
     wrote.map(|_| ()).map_err(|e| {
         format!(
             "Saverr cannot write to {}: {e}{who}. The folder is probably owned by root or another user; \
@@ -282,20 +285,20 @@ fn normalize_server(input: &str) -> Result<(String, Option<bool>), ApiError> {
     Ok((with_port, https))
 }
 
+#[derive(Debug)]
+struct MissingToken;
+impl std::fmt::Display for MissingToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Enter the access token for the new server (or pick it from the server list).")
+    }
+}
+impl std::error::Error for MissingToken {}
+
 async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>) -> ApiResult<Value> {
     let server = match &u.server {
         Some(s) => Some(normalize_server(s)?),
         None => None,
     };
-    // Pointing Saverr at a different server must come with that server's own token. Otherwise the token
-    // saved for the old server would be sent to whatever address was typed in (token theft / LAN probing).
-    if let Some((host, _)) = &server {
-        let current = st.settings.get();
-        let new_token = u.server_token.as_deref().map(str::trim).unwrap_or("");
-        if !host.eq_ignore_ascii_case(&current.server) && new_token.is_empty() {
-            return Err(ApiError::bad("Enter the access token for the new server (or pick it from the server list)."));
-        }
-    }
     let root = &st.cfg.download_dir;
     let movie_path = check_folder(root, &u.movie_path, "Movies folder")?;
     let show_path = check_folder(root, &u.show_path, "TV Shows folder")?;
@@ -322,7 +325,7 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
         }
     }
     st.settings
-        .update(|s| {
+        .try_update(|s| {
             if let Some(p) = &movie_path {
                 s.movie_path = p.clone();
             }
@@ -336,6 +339,14 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
                 s.name = n.trim().to_string();
             }
             if let Some((host, https)) = &server {
+                if !host.eq_ignore_ascii_case(&s.server) {
+                    if u.server_token.as_deref().unwrap_or("").trim().is_empty() {
+                        return Err(MissingToken.into());
+                    }
+                    s.allow_insecure = Some(false);
+                    s.machine_id.clear();
+                    if u.name.is_none() { s.name.clear(); }
+                }
                 s.server = host.clone();
                 if u.ssl.is_none() {
                     if let Some(h) = https {
@@ -360,8 +371,9 @@ async fn save_settings(State(st): State<AppState>, Json(u): Json<SettingsUpdate>
             if let Some(v) = u.logging {
                 s.logging = v;
             }
+            Ok(())
         })
-        .map_err(|e| upstream_internal(&st, e))?;
+        .map_err(|e| if e.is::<MissingToken>() { ApiError::bad(e.to_string()) } else { upstream_internal(&st, e) })?;
     Ok(Json(settings_json(&st)))
 }
 
@@ -377,6 +389,7 @@ fn upstream_internal(st: &AppState, e: anyhow::Error) -> ApiError {
 async fn pin_create(State(st): State<AppState>) -> ApiResult<Value> {
     let client_id = st.settings.get().client_id;
     let pin = st.tv.create_pin(&client_id).await.map_err(|e| upstream(&st, e))?;
+    *st.pending_pin.lock().await = Some((pin.id, pin.code.clone(), std::time::Instant::now()));
     Ok(Json(json!({ "id": pin.id, "code": pin.code, "auth_url": pin.auth_url })))
 }
 
@@ -386,15 +399,20 @@ struct PinCheck {
     code: String,
 }
 
-async fn pin_check(State(st): State<AppState>, Query(q): Query<PinCheck>) -> ApiResult<Value> {
-    if q.code.is_empty() || !q.code.bytes().all(|b| b.is_ascii_alphanumeric()) {
-        return Err(ApiError::bad("invalid code"));
+async fn pin_check(State(st): State<AppState>, Json(q): Json<PinCheck>) -> ApiResult<Value> {
+    // Serialize polls so an approved PIN is consumed exactly once.
+    let mut pending = st.pending_pin.lock().await;
+    if !pending.as_ref().is_some_and(|(id, code, created)| {
+        *id == q.id && *code == q.code && created.elapsed().as_secs() < 300
+    }) {
+        return Err(ApiError::bad("Unknown or expired sign-in code. Start again."));
     }
     let client_id = st.settings.get().client_id;
     match st.tv.check_pin(&client_id, q.id, &q.code).await {
         Ok(Some(token)) => {
             let user = st.tv.username(&client_id, &token).await.unwrap_or_default();
             st.settings.update(|s| s.user_token = token).map_err(|e| upstream_internal(&st, e))?;
+            *pending = None;
             Ok(Json(json!({ "linked": true, "user": user })))
         }
         Ok(None) => Ok(Json(json!({ "linked": false }))),
@@ -415,7 +433,9 @@ async fn save_token(State(st): State<AppState>, Json(b): Json<TokenBody>) -> Api
     }
     let client_id = st.settings.get().client_id;
     let user = st.tv.username(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
+    let mut pending = st.pending_pin.lock().await;
     st.settings.update(|s| s.user_token = token).map_err(|e| upstream_internal(&st, e))?;
+    *pending = None;
     Ok(Json(json!({ "user": user })))
 }
 
@@ -467,6 +487,7 @@ async fn select_server(State(st): State<AppState>, Json(b): Json<SelectServer>) 
         .update(|s| {
             s.name = name;
             s.server = host;
+            s.machine_id = server.id.clone();
             s.server_token = access;
             s.ssl = ssl;
             s.allow_insecure = Some(false);
@@ -554,9 +575,10 @@ async fn start_download(State(st): State<AppState>, Json(r): Json<DownloadReques
     if !crate::util::is_valid_id(&r.id) {
         return Err(ApiError::bad("invalid item id"));
     }
-    let server = st.server()?;
+    let settings = st.settings.get();
+    let server = PlexServer::from_settings(&settings).map_err(|e| ApiError::bad(e.to_string()))?;
     let root = &st.cfg.download_dir;
-    let base = download_base(root, &st.settings.get(), r.media_type);
+    let base = download_base(root, &settings, r.media_type);
     let incomplete = incomplete_for(root, &base);
     for dir in [&base, &incomplete] {
         if let Err(msg) = make_dir(dir).await {

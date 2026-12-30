@@ -5,6 +5,7 @@ mod auth;
 mod config;
 mod download;
 mod plex;
+mod storage;
 mod util;
 
 use std::io::{IsTerminal, Read, Write};
@@ -58,6 +59,7 @@ async fn main() -> Result<()> {
     let settings = Arc::new(SettingsStore::load(&cfg.config_dir)?);
     let logger = Arc::new(Logger::new(cfg.config_dir.clone(), settings.clone()));
     let state = AppState {
+        pending_pin: Default::default(),
         tv: Arc::new(PlexTv::new(&cfg.plex_tv_url)),
         downloads: Arc::new(DownloadManager::new(logger.clone(), cfg.tuning.clone())),
         logger,

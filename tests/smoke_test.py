@@ -156,12 +156,13 @@ def main():
     check(pin["code"] == "ABCD1234" and "app.plex.tv/auth" in pin["auth_url"], "PIN created with auth URL")
     linked = False
     for _ in range(5):
-        _, r, _ = call("GET", f"/api/auth/pin/check?id={pin['id']}&code={pin['code']}")
+        _, r, _ = call("POST", "/api/auth/pin/check", {"id": pin["id"], "code": pin["code"]})
         if r["linked"]:
             linked = True
             check(r["user"] == "tester", "PIN linked, username resolved")
             break
     check(linked, "PIN eventually approved")
+    check(call("POST", "/api/auth/pin/check", {"id": pin["id"], "code": pin["code"]})[0] == 400, "used PIN rejected")
     _, s, _ = call("GET", "/api/settings")
     check(s["has_user_token"] and "user_token" not in s and "server_token" not in s, "tokens never exposed to the browser")
     _, sv, _ = call("GET", "/api/servers")

@@ -253,6 +253,7 @@ pub struct PlexServer {
     stream_client: reqwest::Client,
     base: String,
     token: String,
+    machine_id: String,
 }
 
 /// Searches strip a leading "the " / "a " because Plex ignores them when sorting.
@@ -289,7 +290,12 @@ impl PlexServer {
             stream_client: shared_client(s.accept_invalid_certs(), true),
             base: s.base_url(),
             token: s.server_token.clone(),
+            machine_id: s.machine_id.clone(),
         })
+    }
+
+    pub fn source_id(&self) -> String {
+        format!("{}|{}", self.base, self.machine_id)
     }
 
     pub fn streaming_client(&self) -> &reqwest::Client {

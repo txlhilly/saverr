@@ -435,7 +435,7 @@ async function linkPlex() {
     pinTimer = setInterval(async () => {
       if (Date.now() - started > 5 * 60 * 1000) { stopPinPolling(); status(st, 'Code expired. Try again.', 'bad'); return; }
       try {
-        const r = await api(`/auth/pin/check?id=${pin.id}&code=${encodeURIComponent(pin.code)}`);
+        const r = await api('/auth/pin/check', { method: 'POST', body: { id: pin.id, code: pin.code } });
         if (r.linked) {
           stopPinPolling();
           $('link-box').hidden = true;
