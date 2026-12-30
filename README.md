@@ -103,7 +103,7 @@ Copy [example.env](example.env) to `.env` alongside `docker-compose.yml`. Compos
 | `DOWNLOAD_DIR_ARTISTS` | unset | Optional host folder for `/downloads/albums` |
 | `PUID` / `PGID` | `1000` / `1000` | User and group that run Saverr |
 | `SAVERR_USER` / `SAVERR_PASSWORD` | unset | Supply both credentials to skip account creation |
-| `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | unset | Paths to mounted credentials, such as `/run/secrets/saverr_password`. Choose one source per field |
+| `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | unset | Container paths to credential files. Uncomment the matching variables in Compose and use one source per field. See [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/). |
 | `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/bjjnbbq-ninja/saverr` |
 
 ## Security
@@ -116,7 +116,7 @@ Keep `./config` private.
 - Docker credentials override `auth.json`. If you change local access while using them, `external-access.json` stores the username and bypass setting.
 - `settings.json` contains Plex tokens and server settings.
 
-Run `docker compose logs saverr` to review sign-in and account setup attempts. Each entry includes the time, connecting IP, outcome and HTTP status. Behind a proxy, the IP may be the proxy’s. Saverr omits usernames, passwords and session cookies from these entries.
+Run `docker compose logs saverr` to review sign-in and setup attempts, sign-outs and changes to local sign-in bypass. Each entry includes the time and connecting IP, which may be a proxy’s address. Sign-in attempts include the outcome and HTTP status. Bypass entries show `enabled=true` or `enabled=false`. These entries omit usernames, passwords and session cookies.
 
 ## Updating Saverr
 

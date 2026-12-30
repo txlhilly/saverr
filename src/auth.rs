@@ -243,6 +243,7 @@ async fn authenticate(st: AppState, ip: IpAddr, headers: HeaderMap, input: Crede
         let account = Account::new(user, &input.password, input.local_bypass);
         save_private(&dir.join("auth.json"), &serde_json::to_vec(&account)?, true)?;
         store.account.get_or_init(|| account);
+        log_local_access(ip, input.local_bypass, "setup");
         Ok(true)
     }).await;
     match result {
@@ -265,6 +266,10 @@ async fn authenticate(st: AppState, ip: IpAddr, headers: HeaderMap, input: Crede
 pub struct AccessChange {
     password: String,
     local_bypass: bool,
+}
+
+fn log_local_access(ip: IpAddr, enabled: bool, source: &'static str) {
+    tracing::info!(action = "local_bypass", ip = %ip.to_canonical(), enabled, source, "local sign-in preference");
 }
 
 pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
@@ -295,7 +300,11 @@ pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): Connec
             ("auth.json", serde_json::to_vec(&updated)?)
         };
         save_private(&dir.join(name), &data, false)?;
-        *account.local_bypass.write().unwrap() = enabled;
+        let mut current = account.local_bypass.write().unwrap();
+        if *current != enabled {
+            *current = enabled;
+            log_local_access(peer.ip(), enabled, "settings");
+        }
         Ok(true)
     }).await;
     match result {
@@ -308,9 +317,16 @@ pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): Connec
     }
 }
 
-pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn logout(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>, headers: HeaderMap) -> Response {
     if let Some(token) = cookie(&headers) {
-        st.auth.sessions.lock().unwrap().retain(|s| s.token != token);
+        let mut sessions = st.auth.sessions.lock().unwrap();
+        if let Some(index) = sessions.iter().position(|s| bool::from(s.token.as_bytes().ct_eq(token.as_bytes()))) {
+            let session = sessions.remove(index).unwrap();
+            drop(sessions);
+            if session.issued.elapsed().as_secs() < SESSION_SECS {
+                tracing::info!(action = "logout", ip = %peer.ip().to_canonical(), "signed out");
+            }
+        }
     }
     session_response(&headers, "", 0)
 }

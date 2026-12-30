@@ -244,22 +244,40 @@ def main():
     code, _, hdr = post("/api/auth/login", {"username": "external", "password": "mounted password"})
     check(code == 200, "mounted credentials accepted without trailing newline")
     external = {"Cookie": hdr["Set-Cookie"].split(";")[0]}
-    check(post(route, {"password": "mounted password", "local_bypass": True}, headers=external)[0] == 200,
-          "Docker account can save a separate preference")
+    preference = {"password": "mounted password", "local_bypass": True}
+    check(post(route, dict(preference, password="wrong"), headers=external)[0] == 403,
+          "rejected settings change cannot enable bypass")
+    for enabled in (True, True, False):
+        check(post(route, dict(preference, local_bypass=enabled), headers=external)[0] == 200,
+              f"Docker account saves local bypass {enabled}")
+    check(post("/api/auth/logout", headers=external)[0] == 200, "sign out")
+    check(req("GET", "/api/status", headers=external)[0] == 401, "signed-out session revoked")
+    check(post("/api/auth/logout", headers=external)[0] == 200, "repeated sign out is harmless")
+    code, _, hdr = post("/api/auth/login", {"username": "external", "password": "mounted password"})
+    check(code == 200, "can sign back in")
+    new_cookie = hdr["Set-Cookie"].split(";")[0]
+    check(post(route, preference, headers={"Cookie": new_cookie})[0] == 200, "restore bypass for restart")
     with open(os.path.join(CFG, "external-access.json")) as f:
         check(json.load(f) == {"username": "external", "local_bypass": True}, "external preference contains no secrets")
     app.terminate()
     app.wait(15)
     with open(log_path, encoding="utf-8") as log:
-        attempts = [line for line in log if "authentication attempt" in line]
-    check(len(attempts) == 4, "one log entry per login attempt")
-    for line, status in zip(attempts, (403, 422, 401, 200)):
+        events = [line for line in log if 'action=' in line]
+    attempts = [line for line in events if "authentication attempt" in line]
+    changes = [line for line in events if 'action="local_bypass"' in line]
+    check(len(changes) == 3 and all(f"enabled={value}" in line for line, value in
+          zip(changes, ("true", "false", "true"))), "only effective bypass changes logged")
+    check(sum('action="logout"' in line for line in events) == 1, "only active sign out logged")
+    check(all("ip=127.0.0.1" in line for line in events), "audit entries include the peer IP")
+    check(len(attempts) == 5, "one log entry per login attempt")
+    for line, status in zip(attempts, (403, 422, 401, 200, 200)):
         outcome = "success" if status == 200 else "failure"
         check(f'status={status}' in line and f'outcome="{outcome}"' in line
               and 'action="login"' in line and "ip=127.0.0.1" in line, f"logged login outcome {status}")
-    check(all(value not in line for line in attempts for value in
+    check(all(value not in line for line in events for value in
               ("external", "mounted password", credentials["username"], credentials["password"],
-               external["Cookie"].split("=", 1)[1])), "login logs exclude credentials and session tokens")
+               external["Cookie"].split("=", 1)[1], new_cookie.split("=", 1)[1])),
+          "audit logs exclude credentials and session tokens")
     app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
     check(req("GET", "/api/status")[0] == 200, "Docker bypass survives restart")
 
