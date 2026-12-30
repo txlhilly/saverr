@@ -10,7 +10,8 @@ async function open(session) {
   const elements = {};
   for (const [, tag, id] of html.matchAll(/<([^>]*?\bid="([^"]+)"[^>]*)>/g)) {
     elements[id] = { hidden: /\bhidden\b/.test(tag), checked: /\bchecked\b/.test(tag),
-      value: '', focus() {}, addEventListener() {} };
+      value: '', focus() {}, addEventListener() {}, select() { this.selected = true; },
+      setSelectionRange(start, end) { this.range = [start, end]; } };
   }
   const requests = [];
   let reloads = 0;
@@ -21,15 +22,17 @@ async function open(session) {
       requests.push({ url, ...init });
       const payload = {
         '/api/auth/session': session,
+        '/api/auth/local-access': { signed_in: session.signed_in, local: init.body && JSON.parse(init.body).local_bypass },
         '/api/status': { configured: true },
         '/api/download/status': { state: 'idle', timing: { sync_ms: 500 } },
       }[url];
       const denied = init.body && JSON.parse(init.body).password === 'wrong';
-      return { ok: !denied, status: denied ? 401 : 200, json: async () => denied ? {error:'Incorrect password'} : payload || {} };
+      const failure = url === '/api/auth/local-access' ? 403 : 401;
+      return { ok: !denied, status: denied ? failure : 200, json: async () => denied ? {error:'Incorrect password'} : payload || {} };
     },
   };
   await vm.runInNewContext(source, context);
-  return { elements, requests, reloads: () => reloads };
+  return { elements, requests, context, reloads: () => reloads };
 }
 
 (async () => {
@@ -68,9 +71,49 @@ async function open(session) {
   signed.elements.timing.open = true;
   await signed.elements.timing.ontoggle();
   assert.equal(JSON.parse(signed.elements['timing-report'].value).sync_ms, 500);
+  const report = signed.elements['timing-report'];
+  const copy = signed.elements['timing-copy'].onclick;
+  let contents = '';
+  signed.context.document.execCommand = command => {
+    if (command !== 'copy' || !report.selected) return false;
+    contents = report.value.slice(...report.range);
+    return true;
+  };
+  await copy();
+  assert.equal(contents, report.value);
+  assert.equal(signed.elements['timing-status'].textContent, 'Copied to clipboard.');
+  contents = '';
+  signed.context.navigator = { clipboard: { writeText: async text => { contents = text; } } };
+  signed.context.document.execCommand = () => false;
+  await copy();
+  assert.equal(contents, report.value);
+  signed.context.navigator.clipboard.writeText = async () => { throw new Error('blocked'); };
+  await copy();
+  assert.match(signed.elements['timing-status'].textContent, /blocked/);
+  const fields = signed.elements;
+  fields['opt-local'].checked = true;
+  fields['opt-local'].onchange();
+  assert.equal(fields['local-confirm'].hidden, false);
+  fields['local-password'].value = 'wrong';
+  await fields['local-save'].onclick();
+  assert.equal(signed.reloads(), 0);
+  assert.equal(fields['local-password'].value, '');
+  assert.equal(fields['local-status'].textContent, 'Incorrect password');
+  fields['local-password'].value = 'example phrase';
+  await fields['local-save'].onclick();
+  assert.equal(signed.requests.at(-1).url, '/api/auth/local-access');
+  assert.ok(fields['local-confirm'].hidden && !fields['open-warning'].hidden);
+  fields['opt-local'].checked = false;
+  fields['opt-local'].onchange();
+  fields['local-reset'].onclick();
+  assert.ok(fields['opt-local'].checked);
   await signed.elements['btn-logout'].onclick();
   assert.equal(signed.requests.at(-1).url, '/api/auth/logout');
   const local = await open({ local: true });
   assert.ok(!local.elements.workspace.hidden && !local.elements['open-warning'].hidden);
+  local.elements['local-password'].value = 'example phrase';
+  local.elements['opt-local'].checked = false;
+  await local.elements['local-save'].onclick();
+  assert.equal(local.reloads(), 1);
   console.log('Saverr access and diagnostic UI checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

@@ -79,6 +79,7 @@ pub fn router(state: AppState) -> Router {
         .route("/auth/pin", post(pin_create))
         .route("/auth/pin/check", post(pin_check))
         .route("/auth/token", post(save_token))
+        .route("/auth/local-access", post(crate::auth::change_access))
         .route("/servers", get(list_servers))
         .route("/servers/select", post(select_server))
         .route("/servers/test", post(test_server))
@@ -129,6 +130,7 @@ fn settings_json(st: &AppState) -> Value {
         "allow_insecure": s.accept_invalid_certs(),
         "logging": s.logging,
         "login_enabled": st.auth.configured(),
+        "local_bypass": st.auth.local_bypass(),
         "has_user_token": !s.user_token.is_empty(),
         "has_server_token": !s.server_token.is_empty(),
         "configured": s.is_configured(),

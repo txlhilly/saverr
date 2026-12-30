@@ -65,7 +65,7 @@ Docker settings are optional. Use `.env` (copy `example.env`) or `docker-compose
 | Variable | Default | Purpose |
 |---|---|---|
 | `DOWNLOAD_DIR` | `./downloads` | Folder on your server that is mounted at `/downloads` |
-| `SAVERR_USER` + `SAVERR_PASSWORD` | empty | Manage the account externally and require sign-in everywhere. Leave empty for in-app setup. |
+| `SAVERR_USER` + `SAVERR_PASSWORD` | empty | Manage the account externally. Sign-in is required everywhere by default. Leave empty for in-app setup. |
 | `SAVERR_USER_FILE` + `SAVERR_PASSWORD_FILE` | empty | Paths inside the container to username and password files. Choose one source per field. |
 | `PUID` / `PGID` | `1000` / `1000` | The host user the container runs as, so files are owned by you (`id -u`, `id -g`) |
 | `SAVERR_VERSION` | `latest` | Docker image tag |
@@ -77,8 +77,9 @@ To change the web UI port, edit `ports:` in `docker-compose.yml` (the number bef
 Saverr has one account, separate from Plex. The first device to finish setup on your local network creates that account. Complete setup promptly on a trusted network. Upgrades from password-free builds also start here. Existing Plex settings are preserved.
 
 - **In-app setup** stores the username, salt, password hash and local sign-in preference in `/config/auth.json`. Keep this file private. A damaged file blocks startup instead of reopening setup.
-- **External credentials** skip setup, override any saved account and always require login. They work for unattended installs and recovery. Removing the override restores your previous in-app account and its local sign-in preference. Without a saved account, setup opens again.
-- **Reset** an in-app password or change the local sign-in preference by stopping Saverr, moving `auth.json` to a private backup outside the mounted folder and restarting on a trusted network. Complete setup again. Keep `settings.json` in place.
+- **Local access** can be changed under **Settings → Local network access**. Toggle **Skip sign-in on my local network**, enter the current Saverr password and select **Save local access**. Devices without a session must sign in on their next request when bypass is turned off.
+- **External credentials** skip setup and override any saved account. Sign-in is required by default. If you change local access, Saverr saves only the external username and preference in `/config/external-access.json`. This preference applies to that username even after a password rotation. Removing the override restores the in-app account and its own local sign-in preference. Without a saved account, setup opens again.
+- **Reset** an in-app password by stopping Saverr, moving `auth.json` to a private backup outside the mounted folder and restarting on a trusted network. Complete setup again. Keep `settings.json` in place.
 - **Sessions** expire after 12 hours or when Saverr restarts. Sign out to end a session immediately. A sign-in form alone does not encrypt traffic. Use HTTPS for remote access and keep the original Host header when proxying.
 
 ### Docker secrets

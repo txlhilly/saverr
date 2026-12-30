@@ -14,6 +14,11 @@ const job = {
   current_file: 'movie.mkv', kind: 'one', state: 'transferring',
   bytes_done: 1000, bytes_total: 1000, percent: 100, speed_bps: 1234,
 };
+context.renderJob({ ...job, state: 'preparing', message: 'Checking available disk space…' });
+assert.equal(elements['dl-progress'].textContent, 'Checking available disk space…');
+assert.ok(elements.bar.hidden && elements['btn-pause'].hidden);
+context.renderJob({ ...job, message: 'Waiting for Plex…' });
+assert.equal(elements['dl-progress'].textContent, 'Waiting for Plex…');
 context.renderJob(job);
 assert.match(elements['dl-progress'].textContent, /\/s/);
 job.state = 'finalizing';

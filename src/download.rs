@@ -333,7 +333,11 @@ impl DownloadManager {
                 },
                 unit: "",
                 title: String::new(),
-                message: String::new(),
+                message: match scope {
+                    Scope::Item => "Requesting file details from Plex…",
+                    Scope::Season => "Getting the list of episodes or tracks from Plex…",
+                    Scope::All => "Getting the complete file list from Plex…",
+                }.to_owned(),
                 current_file: String::new(),
                 files_total: 0,
                 files_done: 0,
@@ -405,6 +409,7 @@ async fn run_job<F>(
     }
 
     // 2. Build the task list. Multi-file jobs skip files that already exist (as the original did).
+    job.lock().message = "Checking the destination for existing files…".into();
     let root_tmp = plan.root.as_ref().map(|r| incomplete_dir.join(r));
     let mut tasks = Vec::new();
     let mut skipped = 0usize;
@@ -479,6 +484,7 @@ async fn run_job<F>(
     }
 
     // 3. Check there is room, then transfer.
+    job.lock().message = "Checking partial downloads and available disk space…".into();
     if let Err(e) = check_free_space(&tasks, &download_dir, &incomplete_dir, &server.source_id()).await {
         job.finish(JobState::Failed, format!("{e}"));
         return;
@@ -926,9 +932,11 @@ async fn download_file(
     stall: Duration,
 ) -> Result<FileOutcome> {
     check_part_key(&task.part_key)?;
+    job.lock().message = "Preparing the incomplete folder…".into();
     let (staging, part) = pin_parent(&task.temp, true)?;
     let url = format!("{}?download=1", server.url(&task.part_key));
     let source = server.source_id();
+    job.lock().message = "Checking for a resumable file…".into();
     let meta = resume_meta(&part, &source, &task.part_key, task.size).await;
     let mut resume_from = match tokio::fs::symlink_metadata(&part).await {
         Ok(m) if m.is_file() && meta.is_some() && task.size.is_some_and(|n| m.len() < n) => m.len(),
@@ -941,6 +949,11 @@ async fn download_file(
 
     // Request (with Range when resuming). A partial file the server cannot continue is discarded.
     let resp = loop {
+        job.lock().message = if resume_from > 0 {
+            "Asking Plex to resume the file…".into()
+        } else {
+            "Waiting for Plex to start the transfer…".into()
+        };
         let mut req = client.get(&url).header("X-Plex-Token", server.token());
         if resume_from > 0 {
             req = req.header(RANGE, format!("bytes={resume_from}-"));
@@ -1003,6 +1016,7 @@ async fn download_file(
             i.bytes_total = i.bytes_finished.saturating_add(t).max(i.bytes_total);
         }
     }
+    job.lock().message = "Opening the partial file for writing…".into();
     let mut file = if append {
         let f = safe_options().append(true).open(&part).await?;
         anyhow::ensure!(regular(&f).await? == start_offset, "Partial file changed during resume");
@@ -1024,7 +1038,7 @@ async fn download_file(
     {
         let mut i = job.lock();
         i.bytes_current = written;
-        i.message.clear(); // a retry message, if any, is over
+        i.message = "Waiting for the first data from Plex…".into();
     }
     let mut stream = resp.bytes_stream();
 
@@ -1066,7 +1080,9 @@ async fn download_file(
                         last_write = Instant::now();
                         #[cfg(all(target_os = "linux", any(target_arch = "x86_64", target_arch = "aarch64")))]
                         writeback.schedule(written);
-                        job.lock().bytes_current = written;
+                        let mut progress = job.lock();
+                        progress.message.clear();
+                        progress.bytes_current = written;
                     }
                 }
             }

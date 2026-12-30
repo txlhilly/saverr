@@ -171,6 +171,20 @@
       <span id="test-status" class="status"></span>
     </div>
 
+    <details id="local-access">
+      <summary>Local network access</summary>
+      <label class="check"><input id="opt-local" type="checkbox" disabled> Skip sign-in on my local network</label>
+      <p class="note">When enabled, local devices can browse Plex, change settings and download files. Leave this off if you use a proxy.</p>
+      <div id="local-confirm" hidden>
+        <label class="field-label" for="local-password">Current Saverr password</label>
+        <input type="password" id="local-password" autocomplete="current-password" maxlength="1024">
+        <div class="row">
+          <button type="button" class="primary" id="local-save">Save local access</button>
+          <button type="button" id="local-reset">Cancel</button>
+        </div>
+      </div>
+      <span role="status" class="status" id="local-status"></span>
+    </details>
     <details id="timing">
       <summary>Download diagnostics</summary>
       <label for="timing-report" class="field-label">Latest completed file in the current or most recent job (milliseconds)</label>

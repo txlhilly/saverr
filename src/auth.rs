@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::io::Write;
 use std::net::{IpAddr, SocketAddr};
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use axum::extract::{ConnectInfo, Request, State};
@@ -30,7 +30,7 @@ struct Account {
     username: String,
     salt: [u8; 16],
     hash: [u8; 32],
-    local_bypass: bool,
+    local_bypass: RwLock<bool>,
 }
 
 impl Account {
@@ -38,13 +38,38 @@ impl Account {
         let salt = *Uuid::new_v4().as_bytes();
         let mut hash = [0; 32];
         pbkdf2::derive(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &salt, password.as_bytes(), &mut hash);
-        Self { username, salt, hash, local_bypass }
+        Self { username, salt, hash, local_bypass: RwLock::new(local_bypass) }
     }
 
     fn matches(&self, username: &str, password: &str) -> bool {
         pbkdf2::verify(pbkdf2::PBKDF2_HMAC_SHA256, ROUNDS, &self.salt,
                        password.as_bytes(), &self.hash).is_ok() && username == self.username
     }
+}
+
+// External credentials stay in Docker. Only the owner's preference is saved.
+#[derive(Serialize, Deserialize)]
+struct ExternalAccess {
+    username: String,
+    local_bypass: bool,
+}
+
+fn save_private(path: &std::path::Path, data: &[u8], create_only: bool) -> anyhow::Result<()> {
+    let tmp = path.with_file_name(format!(".auth-{}.tmp", Uuid::new_v4()));
+    let mut file = private_file(&tmp, true)?;
+    let saved = (|| -> anyhow::Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        if create_only {
+            crate::storage::publish(&tmp, path)?;
+        } else {
+            std::fs::rename(&tmp, path)?;
+        }
+        Ok(())
+    })();
+    if saved.is_err() { let _ = std::fs::remove_file(tmp); }
+    saved
 }
 
 struct Session {
@@ -54,6 +79,7 @@ struct Session {
 
 pub struct Auth {
     account: OnceLock<Account>,
+    external: bool,
     sessions: Mutex<VecDeque<Session>>,
     attempts: Mutex<VecDeque<(IpAddr, Instant)>>,
     worker: Arc<tokio::sync::Semaphore>,
@@ -63,15 +89,21 @@ impl Auth {
     pub fn load(cfg: &mut AppConfig) -> anyhow::Result<Self> {
         let path = cfg.config_dir.join("auth.json");
         let account = OnceLock::new();
+        let external = cfg.ui_user.is_some();
         if let (Some(user), Some(pass)) = (cfg.ui_user.take(), cfg.ui_pass.take()) {
-            account.get_or_init(|| Account::new(user, &pass, false));
+            let pref = cfg.config_dir.join("external-access.json");
+            let bypass = if pref.try_exists()? {
+                let saved: ExternalAccess = serde_json::from_reader(private_file(&pref, false)?)?;
+                saved.username == user && saved.local_bypass
+            } else { false };
+            account.get_or_init(|| Account::new(user, &pass, bypass));
         } else if path.try_exists()? {
             // A damaged auth file must never reopen initial registration.
             let saved: Account = serde_json::from_reader(private_file(&path, false)?)?;
             account.get_or_init(|| saved);
         }
         Ok(Self {
-            account, sessions: Mutex::default(), attempts: Mutex::default(),
+            account, external, sessions: Mutex::default(), attempts: Mutex::default(),
             worker: Arc::new(tokio::sync::Semaphore::new(1)),
         })
     }
@@ -81,13 +113,17 @@ impl Auth {
     pub fn mode(&self) -> &'static str {
         match self.account.get() {
             None => "setup required",
-            Some(a) if a.local_bypass => "local bypass enabled",
+            Some(_) if self.local_bypass() => "local bypass enabled",
             Some(_) => "required",
         }
     }
 
+    pub fn local_bypass(&self) -> bool {
+        self.account.get().is_some_and(|a| *a.local_bypass.read().unwrap())
+    }
+
     fn bypass(&self, peer: IpAddr, headers: &HeaderMap) -> bool {
-        self.account.get().is_some_and(|a| a.local_bypass) && direct_local(peer, headers)
+        self.local_bypass() && direct_local(peer, headers)
     }
 
     fn signed_in(&self, headers: &HeaderMap) -> bool {
@@ -205,17 +241,7 @@ async fn authenticate(st: AppState, ip: IpAddr, headers: HeaderMap, input: Crede
         }
         anyhow::ensure!(create, "Account not configured");
         let account = Account::new(user, &input.password, input.local_bypass);
-        let tmp = dir.join(format!(".auth-{}.tmp", Uuid::new_v4()));
-        let mut file = private_file(&tmp, true)?;
-        let saved = (|| -> anyhow::Result<()> {
-            file.write_all(&serde_json::to_vec(&account)?)?;
-            file.sync_all()?;
-            drop(file);
-            crate::storage::publish(&tmp, &dir.join("auth.json"))?;
-            Ok(())
-        })();
-        if saved.is_err() { let _ = std::fs::remove_file(tmp); }
-        saved?;
+        save_private(&dir.join("auth.json"), &serde_json::to_vec(&account)?, true)?;
         store.account.get_or_init(|| account);
         Ok(true)
     }).await;
@@ -233,6 +259,53 @@ async fn authenticate(st: AppState, ip: IpAddr, headers: HeaderMap, input: Crede
     if sessions.len() >= 32 { sessions.pop_front(); }
     sessions.push_back(Session { token: token.clone(), issued: Instant::now() });
     session_response(&headers, &token, SESSION_SECS)
+}
+
+#[derive(Deserialize)]
+pub struct AccessChange {
+    password: String,
+    local_bypass: bool,
+}
+
+pub async fn change_access(State(st): State<AppState>, ConnectInfo(peer): ConnectInfo<SocketAddr>,
+                           headers: HeaderMap, Json(change): Json<AccessChange>) -> Response {
+    if change.password.is_empty() || change.password.len() > 1024 {
+        return error(StatusCode::BAD_REQUEST, "Enter your current Saverr password.");
+    }
+    let auth = st.auth.clone();
+    let Ok(permit) = auth.worker.clone().try_acquire_owned() else {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Another account request is in progress. Try again shortly.");
+    };
+    if !auth.allow_attempt(peer.ip()) {
+        return error(StatusCode::TOO_MANY_REQUESTS, "Too many attempts. Try again in one minute.");
+    }
+    let dir = st.cfg.config_dir.clone();
+    let enabled = change.local_bypass;
+    let result = tokio::task::spawn_blocking(move || -> anyhow::Result<bool> {
+        let _permit = permit;
+        let Some(account) = auth.account.get() else { return Ok(false) };
+        if !account.matches(&account.username, &change.password) { return Ok(false); }
+        let (name, data) = if auth.external {
+            ("external-access.json", serde_json::to_vec(&ExternalAccess {
+                username: account.username.clone(), local_bypass: enabled,
+            })?)
+        } else {
+            let mut updated = serde_json::to_value(account)?;
+            updated["local_bypass"] = json!(enabled);
+            ("auth.json", serde_json::to_vec(&updated)?)
+        };
+        save_private(&dir.join(name), &data, false)?;
+        *account.local_bypass.write().unwrap() = enabled;
+        Ok(true)
+    }).await;
+    match result {
+        Ok(Ok(true)) => session(State(st), ConnectInfo(peer), headers).await.into_response(),
+        Ok(Ok(false)) => error(StatusCode::FORBIDDEN, "Incorrect Saverr password."),
+        other => {
+            tracing::error!("Access change failed: {other:?}");
+            error(StatusCode::INTERNAL_SERVER_ERROR, "Could not save local access. Check the server log.")
+        }
+    }
 }
 
 pub async fn logout(State(st): State<AppState>, headers: HeaderMap) -> Response {

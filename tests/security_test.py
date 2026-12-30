@@ -120,7 +120,17 @@ def main():
     check(post("/api/auth/setup", credentials, headers={"Forwarded": "for=127.0.0.1"})[0] == 403, "forwarded setup refused")
     check(req("POST", "/api/auth/setup", credentials)[0] == 403, "setup requires CSRF header")
     check(post("/api/auth/setup", dict(credentials, password="short"))[0] == 400, "short password refused")
-    check(post("/api/auth/setup", credentials)[0] == 200, "account created")
+    code, _, headers = post("/api/auth/setup", credentials)
+    check(code == 200, "account created")
+    cookie = {"Cookie": headers["Set-Cookie"].split(";")[0]}
+    change = {"password": credentials["password"], "local_bypass": False}
+    route = "/api/auth/local-access"
+    check(post(route, dict(change, password="wrong"))[0] == 403, "bypass alone cannot change access")
+    check(req("GET", "/api/settings")[1]["local_bypass"], "wrong password leaves bypass unchanged")
+    check(post(route, change)[0] == 200, "owner can disable local bypass")
+    check(req("GET", "/api/status")[0] == 401, "anonymous LAN requests now require login")
+    check(req("GET", "/api/status", headers=cookie)[0] == 200, "signed-in browser retains access")
+    check(post(route, dict(change, local_bypass=True), headers=cookie)[0] == 200, "owner can re-enable local bypass")
     check(post("/api/auth/setup", credentials)[0] == 409, "cannot replace existing account")
     check(req("GET", "/api/status")[0] == 200, "direct local bypass enabled")
     check(req("GET", "/api/status", headers={"X-Forwarded-For": "192.168.0.1"})[0] == 401, "forwarded traffic requires login")
@@ -227,8 +237,17 @@ def main():
     app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
     check(req("GET", "/api/status")[0] == 401, "external credentials disable saved local bypass")
     check(post("/api/auth/login", credentials)[0] == 401, "saved credentials suspended during override")
-    check(post("/api/auth/login", {"username": "external", "password": "mounted password"})[0] == 200,
-          "mounted credentials accepted without trailing newline")
+    code, _, hdr = post("/api/auth/login", {"username": "external", "password": "mounted password"})
+    check(code == 200, "mounted credentials accepted without trailing newline")
+    external = {"Cookie": hdr["Set-Cookie"].split(";")[0]}
+    check(post(route, {"password": "mounted password", "local_bypass": True}, headers=external)[0] == 200,
+          "Docker account can save a separate preference")
+    with open(os.path.join(CFG, "external-access.json")) as f:
+        check(json.load(f) == {"username": "external", "local_bypass": True}, "external preference contains no secrets")
+    app.terminate()
+    app.wait(15)
+    app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
+    check(req("GET", "/api/status")[0] == 200, "Docker bypass survives restart")
 
     print(f"\n{checks - len(failures)}/{checks} checks passed")
 

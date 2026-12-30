@@ -263,8 +263,10 @@ async function startDownload() {
   const dlTitle = $('dl-title');
   $('dl').hidden = false;
   dlTitle.className = 'dl-title';
-  dlTitle.textContent = 'Processing download request ...';
-  $('dl-progress').textContent = '';
+  dlTitle.textContent = 'Preparing download';
+  $('dl-progress').className = 'dl-progress';
+  $('dl-progress').textContent = 'Creating missing folders and checking write permissions…';
+  $('bar').hidden = $('btn-pause').hidden = $('btn-cancel').hidden = true;
   $('btn-download').disabled = true;
   try {
     await api('/download', { method: 'POST', body: buildDownloadRequest() });
@@ -273,6 +275,7 @@ async function startDownload() {
   } catch (e) {
     dlTitle.className = 'dl-title bad';
     dlTitle.textContent = e.message;
+    $('dl-progress').textContent = '';
     refreshDownloadButton();
   }
 }
@@ -313,8 +316,8 @@ function renderJob(j) {
 
   switch (j.state) {
     case 'preparing':
-      title.textContent = 'Processing download request ...';
-      prog.textContent = '';
+      title.textContent = 'Preparing download';
+      prog.textContent = j.message || 'Requesting file details from Plex…';
       bar.hidden = true;
       pause.hidden = true;
       cancel.hidden = false;
@@ -337,10 +340,11 @@ function renderJob(j) {
       if (j.state === 'paused') {
         prog.textContent = 'Download Paused!';
         prog.className = 'dl-progress paused';
+      } else if (j.message) {
+        prog.textContent = j.message;
       } else {
         const speed = j.speed_bps ? ` at ${byteSize(j.speed_bps)}/s` : '';
         prog.textContent = `${byteSize(j.bytes_done)} of ${byteSize(j.bytes_total)} (${j.percent}%)${speed}${eta(j.eta_secs)}`;
-        if (j.message) { prog.textContent = j.message; prog.className = 'dl-progress paused'; }
       }
       bar.hidden = false;
       bar.value = j.percent;
@@ -406,8 +410,73 @@ function status(el, text, kind) {
   el.className = 'status' + (kind ? ' ' + kind : '');
 }
 
+let savedLocal = false;
+
+function resetLocalAccess() {
+  $('opt-local').checked = savedLocal;
+  $('local-confirm').hidden = true;
+  $('local-password').value = '';
+  status($('local-status'), '', '');
+}
+
+async function saveLocalAccess() {
+  const enabled = $('opt-local').checked;
+  const password = $('local-password').value;
+  const feedback = $('local-status');
+  if (!password) {
+    status(feedback, 'Enter your current Saverr password.', 'bad');
+    $('local-password').focus();
+    return;
+  }
+  $('opt-local').disabled = $('local-save').disabled = $('local-reset').disabled = true;
+  status(feedback, 'Verifying password…', '');
+  try {
+    const session = await api('/auth/local-access', {
+      method: 'POST', body: { local_bypass: enabled, password },
+    });
+    savedLocal = enabled;
+    resetLocalAccess();
+    if (!session.local && !session.signed_in) {
+      location.reload();
+      return;
+    }
+    $('open-warning').hidden = !session.local;
+    $('btn-logout').hidden = session.local || !session.signed_in;
+    status(feedback, enabled ? 'Local devices can now skip sign-in.' : 'Sign-in required on all networks.', 'ok');
+  } catch (e) {
+    status(feedback, e.message, 'bad');
+  } finally {
+    $('local-password').value = '';
+    $('opt-local').disabled = $('local-save').disabled = $('local-reset').disabled = false;
+  }
+}
+
+async function copyReport() {
+  const report = $('timing-report');
+  const feedback = $('timing-status');
+  report.focus();
+  report.select();
+  report.setSelectionRange(0, report.value.length);
+  // Plain HTTP on a LAN typically lacks the secure-context Clipboard API.
+  // Keep the fallback synchronous within the user's click.
+  let copied = false;
+  if (globalThis.navigator?.clipboard?.writeText) {
+    try {
+      await navigator.clipboard.writeText(report.value);
+      copied = true;
+    } catch (_) { /* Try the selected-text command below. */ }
+  }
+  if (!copied) {
+    try { copied = document.execCommand('copy'); } catch (_) { /* Browser blocked copying. */ }
+  }
+  feedback.textContent = copied ? 'Copied to clipboard.' : 'Browser blocked copying. Use Copy on the selected text.';
+}
+
 async function loadSettings() {
   const s = await api('/settings');
+  savedLocal = s.local_bypass;
+  resetLocalAccess();
+  $('opt-local').disabled = false;
   S.configured = s.configured;
   $('current-server').textContent = s.configured ? `${s.name || s.server} (${s.server})` : 'none';
   $('dl-dir').value = s.download_dir;
@@ -428,6 +497,8 @@ async function loadSettings() {
 }
 
 async function openSettings() {
+  $('local-access').open = false;
+  $('opt-local').disabled = true;
   $('timing').open = false;
   $('timing-status').textContent = '';
   try { await loadSettings(); } catch (e) { status($('test-status'), e.message, 'bad'); }
@@ -543,6 +614,7 @@ async function testConnection() {
 }
 
 async function onSettingsClosed() {
+  resetLocalAccess();
   stopPinPolling();
   try {
     const s = await loadSettings();
@@ -555,6 +627,21 @@ async function onSettingsClosed() {
 // ---------- init ----------
 
 async function startWorkspace() {
+  $('opt-local').onchange = () => {
+    const dirty = $('opt-local').checked !== savedLocal;
+    $('local-confirm').hidden = !dirty;
+    $('local-password').value = '';
+    status($('local-status'), '', '');
+    if (dirty) $('local-password').focus();
+  };
+  $('local-password').onkeydown = (e) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      if (!$('local-save').disabled) saveLocalAccess();
+    }
+  };
+  $('local-save').onclick = saveLocalAccess;
+  $('local-reset').onclick = resetLocalAccess;
   document.querySelectorAll('input[name="type"]').forEach((r) =>
     r.addEventListener('change', () => r.checked && selectType(r.value)));
   $('btn-search').addEventListener('click', doSearch);
@@ -620,6 +707,7 @@ async function init() {
       } catch (e) { showBanner(e.message, true); }
     };
     $('timing').ontoggle = async () => {
+      $('timing-status').textContent = '';
       if (!$('timing').open) return;
       const report = $('timing-report');
       report.value = 'Loading…';
@@ -630,17 +718,7 @@ async function init() {
         $('timing-copy').disabled = !metrics;
       } catch (e) { report.value = e.message; }
     };
-    $('timing-copy').onclick = async () => {
-      const report = $('timing-report');
-      try {
-        await navigator.clipboard.writeText(report.value);
-        $('timing-status').textContent = 'Copied';
-      } catch (_) {
-        report.focus();
-        report.select();
-        $('timing-status').textContent = 'Report selected. Use Copy on your device.';
-      }
-    };
+    $('timing-copy').onclick = copyReport;
     return startWorkspace();
   }
   const setup = session.setup;
