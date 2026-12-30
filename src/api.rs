@@ -102,6 +102,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api", api)
         .fallback(static_file)
         .layer(axum::middleware::from_fn_with_state(state.clone(), crate::auth::request_guard))
+        .layer(axum::middleware::from_fn(crate::auth::log_attempt))
         .layer(axum::middleware::from_fn(crate::auth::security_headers))
         .with_state(state)
 }

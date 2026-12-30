@@ -68,7 +68,7 @@ def expected(key, size):
     return (seed * (size // len(seed) + 1))[:size]
 
 
-def start_app(**overrides):
+def start_app(stdout=None, **overrides):
     env = dict(os.environ, SAVERR_PORT=str(APP_PORT), SAVERR_BIND="127.0.0.1", SAVERR_CONFIG_DIR=CFG,
                SAVERR_DOWNLOAD_DIR=DL, SAVERR_PLEX_TV_URL=f"http://127.0.0.1:{MOCK_PORT}", RUST_LOG="warn")
     env.pop("SAVERR_USER", None)
@@ -76,7 +76,7 @@ def start_app(**overrides):
     env.pop("SAVERR_USER_FILE", None)
     env.pop("SAVERR_PASSWORD_FILE", None)
     env.update(overrides)
-    p = subprocess.Popen([BIN], env=env)
+    p = subprocess.Popen([BIN], env=env, stdout=stdout)
     procs.append(p)
     for _ in range(100):
         try:
@@ -234,8 +234,12 @@ def main():
         f.write("external\n")
     with open(pass_path, "w") as f:
         f.write("mounted password\n")
-    app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
+    log_path = os.path.join(tmp, "auth.log")
+    with open(log_path, "wb") as log:
+        app = start_app(stdout=log, RUST_LOG="info", SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
     check(req("GET", "/api/status")[0] == 401, "external credentials disable saved local bypass")
+    check(req("POST", "/api/auth/login", credentials)[0] == 403, "login without CSRF header blocked")
+    check(post("/api/auth/login", {})[0] == 422, "incomplete login rejected")
     check(post("/api/auth/login", credentials)[0] == 401, "saved credentials suspended during override")
     code, _, hdr = post("/api/auth/login", {"username": "external", "password": "mounted password"})
     check(code == 200, "mounted credentials accepted without trailing newline")
@@ -246,6 +250,16 @@ def main():
         check(json.load(f) == {"username": "external", "local_bypass": True}, "external preference contains no secrets")
     app.terminate()
     app.wait(15)
+    with open(log_path, encoding="utf-8") as log:
+        attempts = [line for line in log if "authentication attempt" in line]
+    check(len(attempts) == 4, "one log entry per login attempt")
+    for line, status in zip(attempts, (403, 422, 401, 200)):
+        outcome = "success" if status == 200 else "failure"
+        check(f'status={status}' in line and f'outcome="{outcome}"' in line
+              and 'action="login"' in line and "ip=127.0.0.1" in line, f"logged login outcome {status}")
+    check(all(value not in line for line in attempts for value in
+              ("external", "mounted password", credentials["username"], credentials["password"],
+               external["Cookie"].split("=", 1)[1])), "login logs exclude credentials and session tokens")
     app = start_app(SAVERR_USER_FILE=user_path, SAVERR_PASSWORD_FILE=pass_path)
     check(req("GET", "/api/status")[0] == 200, "Docker bypass survives restart")
 

@@ -34,8 +34,9 @@ Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from 
 
 ## Requirements
 
-- Docker / Docker Compose
-- Plex Server (Can be used on your own server or a remote friends server as well)
+- Docker with Compose and Git for the quick start
+- Access to a local or shared Plex Media Server
+- Writable storage for configuration and downloads
 
 ## Quick start
 
@@ -49,7 +50,7 @@ mkdir -p config downloads
 docker compose up -d --build
 ```
 
-Open [localhost:9393](http://localhost:9393) or use your server’s local IP on port `9393`. Create a Saverr account with a password of at least 12 characters. **Settings** opens automatically when Plex is unconfigured.
+Open [localhost:9393](http://localhost:9393) or use your server’s local IP on port `9393`. If you didn't define `SAVERR_USER` / `SAVERR_PASSWORD` then create a Saverr account with a password of at least 12 characters. **Settings** opens automatically when Plex is unconfigured.
 
 ## Connecting to Plex
 
@@ -67,7 +68,7 @@ Select **Test connection**. Once connected, close Settings, search for a title a
 
 ## Download locations
 
-Compose mounts the host folder specified by `DOWNLOAD_DIR` in `.env` at `/downloads` inside Saverr. With the supplied `./downloads` setting, the host layout looks like this.
+Compose mounts the host folder specified by `DOWNLOAD_DIR` in `.env` at `/downloads` inside Saverr. With the supplied `downloads/` setting, the host layout looks like this.
 
 ```text
 downloads/
@@ -94,22 +95,28 @@ downloads/
 
 Copy [example.env](example.env) to `.env` alongside `docker-compose.yml`. Compose requires a nonempty `DOWNLOAD_DIR`. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
 
-| Variable | Example or default | Purpose |
+| Variable | Default | Purpose |
 | --- | --- | --- |
 | `DOWNLOAD_DIR` | `./downloads` | Required host folder for partial and completed files |
-| `DOWNLOAD_DIR_MOVIES` | Unset | Optional host folder for `/downloads/movies` |
-| `DOWNLOAD_DIR_TVSHOWS` | Unset | Optional host folder for `/downloads/tv-shows` |
-| `DOWNLOAD_DIR_ARTISTS` | Unset | Optional host folder for `/downloads/albums` |
+| `DOWNLOAD_DIR_MOVIES` | unset | Optional host folder for `/downloads/movies` |
+| `DOWNLOAD_DIR_TVSHOWS` | unset | Optional host folder for `/downloads/tv-shows` |
+| `DOWNLOAD_DIR_ARTISTS` | unset | Optional host folder for `/downloads/albums` |
 | `PUID` / `PGID` | `1000` / `1000` | User and group that run Saverr |
-| `SAVERR_USER` / `SAVERR_PASSWORD` | Unset | Supply both credentials to skip account creation |
-| `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | Unset | Paths to mounted credentials, such as `/run/secrets/saverr_password`. Choose one source per field |
+| `SAVERR_USER` / `SAVERR_PASSWORD` | unset | Supply both credentials to skip account creation |
+| `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | unset | Paths to mounted credentials, such as `/run/secrets/saverr_password`. Choose one source per field |
 | `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/bjjnbbq-ninja/saverr` |
 
 ## Security
 
 Saverr requires sign-in by default. **Settings → Local network access** lets local devices skip sign-in and grants them full access to settings and downloads. Leave this off behind a proxy.
 
-Saverr stores Plex tokens in `./config/settings.json`. Keep that folder private.
+Keep `./config` private.
+
+- `auth.json` stores the in-app username, a random salt, a PBKDF2-SHA256 password hash (600,000 iterations) and the local sign-in bypass setting. Saverr never saves the plaintext password in this file.
+- Docker credentials override `auth.json`. If you change local access while using them, `external-access.json` stores the username and bypass setting.
+- `settings.json` contains Plex tokens and server settings.
+
+Run `docker compose logs saverr` to review sign-in and account setup attempts. Each entry includes the time, connecting IP, outcome and HTTP status. Behind a proxy, the IP may be the proxy’s. Saverr omits usernames, passwords and session cookies from these entries.
 
 ## Updating Saverr
 
@@ -130,7 +137,6 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 
 | Symptom | What to check |
 | --- | --- |
-| Compose reports that `DOWNLOAD_DIR` is missing or empty | Create `.env` from `example.env` if absent, or set `DOWNLOAD_DIR` in your existing `.env`. |
 | `Permission denied` on `/config` or `/downloads`, or Saverr keeps restarting | Check `docker compose logs saverr`. Docker may have created missing host folders as root. Make sure `./config` and `./downloads` (or `DOWNLOAD_DIR`) are writable by `PUID:PGID` (default `1000:1000`). For new, empty default folders, run `sudo chown 1000:1000 ./config ./downloads`, then `docker compose up -d`. |
 | A movie or show is missing | Search from the beginning of the title. Saverr uses Plex’s first-letter index. |
 | A download stays at 100% | After completion, open **Settings → Download diagnostics → Copy report** before starting another job. `sync_ms` measures the wait for disk writes. |
@@ -140,19 +146,6 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 - Saverr supports one account and one active download job at a time.
 - For items with multiple versions or parts, Saverr downloads the first part of the first version.
 - Bulk downloads skip existing files. Single downloads skip a matching name and size or add a numbered suffix when sizes differ.
-
-## Development
-
-Use Rust 1.89 or later, Python 3 and Node.js. The `dev-overrides` build lets the integration tests use a mock Plex server and temporary folders.
-
-```sh
-cargo test --locked
-cargo build --release --locked --features dev-overrides
-python3 tests/smoke_test.py target/release/saverr
-python3 tests/security_test.py target/release/saverr
-node tests/access_ui.js
-node tests/finalizing_ui.js
-```
 
 ## Credits and disclosure
 

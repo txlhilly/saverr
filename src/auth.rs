@@ -381,6 +381,24 @@ pub async fn request_guard(State(st): State<AppState>, req: Request, next: Next)
     next.run(req).await
 }
 
+// Run outside request_guard so blocked requests and JSON rejections are counted too.
+pub async fn log_attempt(ConnectInfo(peer): ConnectInfo<SocketAddr>, req: Request, next: Next) -> Response {
+    let action = match (req.method().as_str(), req.uri().path()) {
+        ("POST", "/api/auth/login") => "login",
+        ("POST", "/api/auth/setup") => "setup",
+        _ => return next.run(req).await,
+    };
+    let response = next.run(req).await;
+    let ip = peer.ip().to_canonical();
+    let status = response.status().as_u16();
+    if response.status().is_success() {
+        tracing::info!(action, %ip, status, outcome = "success", "authentication attempt");
+    } else {
+        tracing::warn!(action, %ip, status, outcome = "failure", "authentication attempt");
+    }
+    response
+}
+
 pub async fn security_headers(req: Request, next: Next) -> Response {
     let private = req.uri().path().starts_with("/api/");
     let mut resp = next.run(req).await;
