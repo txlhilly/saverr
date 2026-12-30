@@ -1,0 +1,8 @@
+target
+.git
+tests
+config
+downloads
+*.md
+.env
+secrets
