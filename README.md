@@ -2,7 +2,7 @@
 
 ## Overview
 
-Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from local and remote Plex servers.
+Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from a local or remote Plex server.
 
 ## Screenshots
 
@@ -34,20 +34,26 @@ Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from 
 
 ## Requirements
 
-- Docker with Compose and Git for the quick start
+- Docker with Compose (AMD64 or ARM64). Tested on RaspbianOS and Ubuntu 24.04 LTS.
 - Access to a local or shared Plex Media Server
 - Writable storage for configuration and downloads
 
 ## Quick start
 
-Run these commands as your regular user for a fresh install. To use a different download folder, set `DOWNLOAD_DIR` in `.env` and create that folder in place of `downloads` before starting Compose.
+Saverr runs from [GitHub Container Registry](https://github.com/txlhilly/saverr/pkgs/container/saverr). For a fresh install, download the two configuration files from [v0.2.0](https://github.com/txlhilly/saverr/releases/tag/v0.2.0) with `curl`.
 
 ```sh
-git clone https://github.com/txlhilly/saverr.git
-cd saverr
-cp example.env .env
-mkdir -p config downloads
-docker compose up -d --build
+mkdir -p saverr/config && cd saverr
+base=https://raw.githubusercontent.com/txlhilly/saverr/v0.2.0
+curl -fsSLO "$base/docker-compose.yml"
+curl -fsSL "$base/example.env" -o .env
+```
+
+Set `DOWNLOAD_DIR` in `.env` to a new or existing host folder. Check `PUID` and `PGID` if your user differs from `1000:1000`. Start Saverr from the same directory.
+
+```sh
+docker compose pull
+docker compose up -d
 ```
 
 Open [localhost:9393](http://localhost:9393) or use your server’s local IP on port `9393`. If you didn't define `SAVERR_USER` / `SAVERR_PASSWORD` then create a Saverr account with a password of at least 12 characters. **Settings** opens automatically when Plex is unconfigured.
@@ -96,7 +102,7 @@ Saverr tracks one request in `./config/download.json`. Starting a different down
 
 ## Configuration
 
-Copy [example.env](example.env) to `.env` alongside `docker-compose.yml`. Compose requires a nonempty `DOWNLOAD_DIR`. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
+Quick start saves [example.env](example.env) as `.env` alongside [docker-compose.yml](docker-compose.yml). Compose requires a nonempty `DOWNLOAD_DIR`. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
@@ -107,7 +113,7 @@ Copy [example.env](example.env) to `.env` alongside `docker-compose.yml`. Compos
 | `PUID` / `PGID` | `1000` / `1000` | User and group that run Saverr |
 | `SAVERR_USER` / `SAVERR_PASSWORD` | unset | Supply both credentials to skip account creation |
 | `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | unset | Container paths to credential files. Uncomment the matching variables in Compose and use one source per field. See [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/). |
-| `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/txlhilly/saverr` |
+| `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/txlhilly/saverr`. Set `0.2.0` to pin the first release. |
 
 ## Security
 
@@ -123,11 +129,11 @@ Run `docker compose logs saverr` to review sign-in and setup attempts, sign-outs
 
 ## Updating Saverr
 
-Keep `./config`, `.env` and your download folders in place. If upgrading from a version with no `.env`, copy `example.env` to `.env` after pulling. Set `DOWNLOAD_DIR` to your existing host folder before starting Saverr.
+Review the [release notes](https://github.com/txlhilly/saverr/releases) for configuration changes. Keep `./config`, `.env` and your download folders in place. If you pinned a version, change `SAVERR_VERSION` to the desired image tag first. From the directory containing `docker-compose.yml`, run
 
 ```sh
-git pull --ff-only
-docker compose up -d --build
+docker compose pull
+docker compose up -d
 ```
 
 ## Backup and recovery

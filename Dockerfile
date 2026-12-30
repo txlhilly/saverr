@@ -28,12 +28,14 @@ RUN T="$(cat /target)" \
 
 COPY src ./src
 COPY static ./static
+ARG SAVERR_VERSION
 # Make sure cargo sees the real sources as newer than the placeholder build.
 RUN T="$(cat /target)" \
  && export "CC_$(echo "$T" | tr - _)=musl-gcc" \
  && touch src/main.rs \
  && cargo build --release --locked --target "$T" \
- && install -D "target/$T/release/saverr" /rootfs/saverr
+ && install -D "target/$T/release/saverr" /rootfs/saverr \
+ && { [ -z "$SAVERR_VERSION" ] || [ "$(/rootfs/saverr --version)" = "saverr $SAVERR_VERSION" ]; }
 
 # scratch has no mkdir/chown, so prepare the directory skeleton here and copy it in.
 # 10001 is the default unprivileged uid; override with `user:` in compose to match host ownership.
@@ -43,7 +45,11 @@ RUN mkdir -p /rootfs-dirs/config /rootfs-dirs/downloads /rootfs-dirs/tmp \
 
 # ---- runtime -----------------------------------------------------------------------------------
 FROM scratch
+LABEL org.opencontainers.image.source="https://github.com/txlhilly/saverr" \
+      org.opencontainers.image.licenses="MIT" \
+      org.opencontainers.image.description="Download movies, TV shows and audio from Plex through a self-hosted web interface."
 
+COPY LICENSE /LICENSE
 COPY --from=build /rootfs-dirs/ /
 COPY --from=build /rootfs/saverr /saverr
 
