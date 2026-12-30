@@ -1,0 +1,7 @@
+/target
+/config/*
+!/config/.gitkeep
+/downloads/*
+!/downloads/.gitkeep
+.env
+/secrets
