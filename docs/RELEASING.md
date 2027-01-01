@@ -2,10 +2,18 @@
 
 The release target is **v0.3.0**. The matching image is **`ghcr.io/txlhilly/saverr:0.3.0`**. The `latest` tag follows the current stable release. GitHub Actions runs the tests and publishes one image for Linux AMD64 and ARM64.
 
+## Pull request checks
+
+Open a pull request against `main` to run **Saverr regression**. Drafts are included. Pushing a commit or reopening the pull request runs the checks again. Open the **Checks** tab for the latest commit and expand the first failing step to see its output.
+
+The workflow validates the Cargo version and lockfile, checks Compose, runs the three JavaScript UI suites, then builds the test image and runs the Rust and Python suites with networking disabled. It uses a read-only repository token and does not publish images. Resolve failures before merging. A green check does not merge the pull request.
+
+Use Synology for NAS-specific behavior and live Plex validation. Record the tested commit and results in the pull request. Manual release checks and stable releases reuse the same regression job before building both image platforms.
+
 ## 1. Put the release files on GitHub
 
 1. Open your local Git clone of [txlhilly/saverr](https://github.com/txlhilly/saverr). If you work from a separate project folder, copy the updated source and release files into the clone. Preserve its `.git` directory.
-2. Review the changes in GitHub Desktop or your Git client. Include `.github/workflows/release.yml`, both Cargo files, `Dockerfile`, `docker-compose.yml`, `example.env`, `LICENSE`, `README.md`, `docs/`, `src/`, `static/` and `tests/`. Include `tests/reliability_ui.js`, `docs/releases/v0.3.0.md` and the ignore files, especially `tests/Dockerfile.dockerignore`. Exclude `.env`, secrets, live configuration, media and `target/`.
+2. Review the changes in GitHub Desktop or your Git client. Include `.github/workflows/regression.yml`, `.github/workflows/release.yml`, both Cargo files, `Dockerfile`, `docker-compose.yml`, `example.env`, `LICENSE`, `README.md`, `docs/`, `src/`, `static/` and `tests/`. Include `tests/reliability_ui.js`, `docs/releases/v0.3.0.md` and the ignore files, especially `tests/Dockerfile.dockerignore`. Exclude `.env`, secrets, live configuration, media and `target/`.
 3. Commit as **Prepare Saverr v0.3.0** and push to the default branch. If the branch is protected, merge the changes through a pull request. Confirm the workflow file appears on GitHub. The quick-start links require a public repository.
 
 ## 2. Run the release checks
