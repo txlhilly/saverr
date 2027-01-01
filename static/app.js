@@ -665,20 +665,24 @@ async function saveToken() {
   } catch (e) { status(st, e.message, 'bad'); }
 }
 
-let serverList = [];
 async function listServers() {
   const st = $('server-status');
   status(st, 'Searching ...');
   $('server-picker').hidden = true;
   try {
-    serverList = (await api('/servers')).servers;
+    const serverList = (await api('/servers')).servers;
     if (!serverList.length) { status(st, 'No Plex servers found! Got token?', 'bad'); return; }
     const opts = [];
-    serverList.forEach((srv, si) => srv.connections.forEach((c, ci) => {
+    serverList.forEach(srv => srv.connections.forEach(c => {
       const tags = [c.local ? 'local' : 'remote', c.relay ? 'relay' : null, c.protocol === 'https' ? 'https' : null]
         .filter(Boolean).join(', ');
-      opts.push({ label: `${srv.name} - ${c.address}:${c.port} (${tags})`, value: `${si}:${ci}`, sort: (c.relay ? 2 : 0) + (c.local ? 0 : 1) });
+      opts.push({
+        label: `${srv.name} - ${c.address}:${c.port} (${tags})`,
+        value: JSON.stringify({ id: srv.id, connection: c }),
+        sort: (c.relay ? 2 : 0) + (c.local ? 0 : 1),
+      });
     }));
+    if (!opts.length) { status(st, 'No Plex connections found. Click List Servers to retry.', 'bad'); return; }
     opts.sort((a, b) => a.sort - b.sort);
     setOptions($('server-select'), opts);
     $('server-picker').hidden = false;
@@ -688,10 +692,9 @@ async function listServers() {
 
 async function useServer() {
   const st = $('server-status');
-  const [si, ci] = $('server-select').value.split(':').map(Number);
-  const srv = serverList[si];
   try {
-    await api('/servers/select', { method: 'POST', body: { id: srv.id, connection: ci } });
+    const selection = JSON.parse($('server-select').value);
+    await api('/servers/select', { method: 'POST', body: selection });
     await loadSettings();
     status(st, 'Server Saved!', 'ok');
   } catch (e) { status(st, 'Error saving! ' + e.message, 'bad'); }

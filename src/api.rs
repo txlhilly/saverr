@@ -477,14 +477,22 @@ async fn list_servers(State(st): State<AppState>) -> ApiResult<Value> {
 #[derive(Deserialize)]
 struct SelectServer {
     id: String,
-    connection: usize,
+    connection: crate::plex::Connection,
 }
 
 async fn select_server(State(st): State<AppState>, Json(b): Json<SelectServer>) -> ApiResult<Value> {
     let (client_id, token) = require_user_token(&st)?;
     let servers = st.tv.servers(&client_id, &token).await.map_err(|e| upstream(&st, e))?;
-    let server = servers.iter().find(|s| s.id == b.id).ok_or_else(|| ApiError::bad("Server not found"))?;
-    let conn = server.connections.get(b.connection).ok_or_else(|| ApiError::bad("Connection not found"))?;
+    // Plex can reorder connections between listing and saving. Only persist
+    // values from the fresh Plex response, never the browser's copy.
+    let stale = || ApiError::new(StatusCode::CONFLICT,
+        "The selected Plex server or connection changed. Click List Servers and select it again.");
+    let mut matches = servers.iter().filter(|s| s.id == b.id);
+    let server = matches.next().ok_or_else(stale)?;
+    if matches.next().is_some() {
+        return Err(stale());
+    }
+    let conn = server.connections.iter().find(|c| *c == &b.connection).ok_or_else(stale)?;
     let ssl = conn.protocol == "https";
     // HTTPS uses plex.tv's `*.plex.direct` name, which has a valid certificate, so verification stays on.
     // Plain HTTP connects to the address directly (no DNS lookup needed).

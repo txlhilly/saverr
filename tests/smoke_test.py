@@ -179,10 +179,39 @@ def main():
     _, s, _ = call("GET", "/api/settings")
     check(s["has_user_token"] and "user_token" not in s and "server_token" not in s, "tokens never exposed to the browser")
     _, sv, _ = call("GET", "/api/servers")
-    check([x["name"] for x in sv["servers"]] == ["Mock Plex", "NoToken Plex"], "server list (players filtered out)")
-    check("access_token" not in json.dumps(sv), "server access token not exposed")
-    code, s, _ = call("POST", "/api/servers/select", {"id": "mock-machine-id", "connection": 0})
-    check(code == 200 and s["configured"] and s["server"] == f"127.0.0.1:{MOCK_PORT}", "server selected and saved")
+    check([x["name"] for x in sv["servers"]] == ["Mock Plex", "Mock Plex", "NoToken Plex"],
+          "discovery excludes players and servers without an ID")
+    check(all(value not in json.dumps(sv) for value in ("access_token", "srvtoken", "other-token")),
+          "server access tokens not exposed")
+    server, _, no_token = sv["servers"]
+    local = {"id": server["id"], "connection": server["connections"][0]}
+    secure = {"id": server["id"], "connection": server["connections"][1]}
+
+    def discovery(mode):
+        urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__control?discovery={mode}", timeout=3).close()
+
+    discovery("reverse")
+    code, s, _ = call("POST", "/api/servers/select", secure)
+    check(code == 200 and s["ssl"] and s["server"] == f"mock.plex.direct:{MOCK_PORT}",
+          "reordered connections preserve the selected HTTPS hostname and port")
+    code, s, _ = call("POST", "/api/servers/select", local)
+    check(code == 200 and s["configured"] and not s["ssl"] and s["server"] == f"127.0.0.1:{MOCK_PORT}",
+          "reordered connections preserve the selected HTTP endpoint")
+    settings_path = os.path.join(CFG, "settings.json")
+    with open(settings_path, "rb") as f:
+        before_selection = f.read()
+    for mode in ("removed", "missing", "duplicate"):
+        discovery(mode)
+        code, error, _ = call("POST", "/api/servers/select", secure)
+        check(code == 409 and "List Servers" in error["error"],
+              f"discovery change ({mode}) prompts refresh despite another server with the same name")
+    discovery("normal")
+    changed = dict(secure["connection"], host=f"changed.plex.direct:{MOCK_PORT}")
+    check(call("POST", "/api/servers/select", dict(secure, connection=changed))[0] == 409,
+          "a different HTTPS hostname cannot be substituted for the selected connection")
+    with open(settings_path, "rb") as f:
+        check(f.read() == before_selection, "rejected selections leave saved settings intact")
+    check(call("GET", "/api/settings")[1] == s, "rejected selections leave active settings intact")
     check(call("POST", "/api/servers/test")[1].get("ok") is True, "test connection ok (POST)")
     check(call("GET", "/api/servers/test")[0] in (404, 405), "test connection is no longer a GET")
     check(call("POST", "/api/auth/token", {"token": "bogus"})[0] == 502, "bad manual token rejected")
@@ -416,9 +445,9 @@ def main():
     code, body, _ = call("POST", "/api/servers/test")
     check(code == 502 and "refused" not in json.dumps(body).lower() and "tcp" not in json.dumps(body).lower(),
           f"unreachable server gives a short error, no OS detail ({body})")
-    code, body, _ = call("POST", "/api/servers/select", {"id": "mock-notoken", "connection": 0})
+    code, body, _ = call("POST", "/api/servers/select", {"id": no_token["id"], "connection": no_token["connections"][0]})
     check(code == 400 and "token" in body["error"], f"a server without an access token never falls back to the account token ({body})")
-    code, s, _ = call("POST", "/api/servers/select", {"id": "mock-machine-id", "connection": 0})
+    code, s, _ = call("POST", "/api/servers/select", local)
     check(code == 200 and s["configured"] and s["allow_insecure"] is False, "re-selected the mock server; certificate checking on")
     code, s, _ = call("POST", "/api/settings", {"ssl": True, "allow_insecure": True})
     check(code == 200 and s["ssl"] and s["allow_insecure"], "self-signed option is saved separately from HTTPS")

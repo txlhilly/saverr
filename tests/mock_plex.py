@@ -166,18 +166,34 @@ class H(BaseHTTPRequestHandler):
         if path == "/api/v2/resources":
             if self.headers.get("X-Plex-Token") != USER_TOKEN:
                 return self.deny(401)
-            return self.send_json([
+            local = dict(protocol="http", address="127.0.0.1", port=PORT, local=True, relay=False,
+                         uri=f"http://127.0.0.1:{PORT}")
+            secure = dict(local, protocol="https", uri=f"https://mock.plex.direct:{PORT}")
+            mode = STATS.get("discovery")
+            connections = [local, secure]
+            if mode == "reverse":
+                connections.reverse()
+            elif mode == "removed":
+                connections = [local]
+            servers = [
                 {"name": "Mock Plex", "provides": "server", "owned": True, "accessToken": SERVER_TOKEN,
-                 "clientIdentifier": "mock-machine-id",
-                 "connections": [{"protocol": "http", "address": "127.0.0.1", "port": PORT, "local": True, "relay": False,
-                                  "uri": f"http://127.0.0.1:{PORT}"}]},
+                 "clientIdentifier": "mock-machine-id", "connections": connections},
+                {"name": "Mock Plex", "provides": "server", "owned": False, "accessToken": "other-token",
+                 "clientIdentifier": "mock-other", "connections": [secure]},
                 {"name": "NoToken Plex", "provides": "server", "owned": False, "clientIdentifier": "mock-notoken",
-                 "connections": [{"protocol": "http", "address": "127.0.0.1", "port": PORT, "local": True, "relay": False}]},
+                 "connections": [local]},
+                {"name": "Missing ID", "provides": "server", "connections": [local]},
                 {"name": "A Player", "provides": "player,client", "owned": True, "clientIdentifier": "x", "connections": []},
-            ])
+            ]
+            if mode == "missing":
+                servers.pop(0)
+            elif mode == "duplicate":
+                servers[1]["clientIdentifier"] = servers[0]["clientIdentifier"]
+            return self.send_json(servers)
         if path == "/__stats":
             return self.send_json(STATS)
         if path == "/__control":
+            STATS["discovery"] = q.get("discovery", [""])[0]
             STATS["delay"] = q.get("delay", [""])[0]
             STATS["waiting"] = ""
             STATS["stall_off"] = q.get("stall_off", ["0"])[0] == "1"
