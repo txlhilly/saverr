@@ -4,6 +4,7 @@
     cargo build --release --features dev-overrides
     python3 tests/security_test.py target/release/saverr
 """
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import http.client
 import json
@@ -176,6 +177,18 @@ def main():
     post("/api/settings", {"allow_insecure": True})
     code, opts, _ = post("/api/settings", {"server": "https://localhost:32401", "server_token": "test2"})
     check(code == 200 and not opts["allow_insecure"], "changing server clears certificate exception")
+    print("[concurrent server changes keep credentials paired]")
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for i in range(6):
+            old = f"localhost:{32401 + i}"
+            new = f"localhost:{32402 + i}"
+            switch = pool.submit(post, "/api/settings", {"server": new, "server_token": f"token-{i}"})
+            edit = pool.submit(post, "/api/settings", {"server": old, "logging": False})
+            check(switch.result()[0] == 200 and edit.result()[0] in (200, 400), "concurrent updates resolved")
+            with open(os.path.join(CFG, "settings.json"), encoding="utf-8") as saved:
+                settings = json.load(saved)
+            check((settings["server"], settings["server_token"]) == (new, f"token-{i}"),
+                  "stale edit cannot move the new token to the previous server")
     post("/api/settings", {"ssl": False})
     code, s, _ = post("/api/settings", {"server": f"127.0.0.1:{MOCK_PORT}", "server_token": "srvtoken"})
     check(code == 200 and s["configured"], "configuring with a token works")
@@ -216,7 +229,7 @@ def main():
     check(not status["active"] and pending["file"] == "slow-movie.mkv" and pending["state"] == "interrupted",
           "restart offers the interrupted movie without downloading")
     recover = "/api/download/recover"
-    choice = {"ticket": pending["ticket"], "dismiss": False}
+    choice = {"ticket": pending["ticket"], "action": "resume"}
     check(post(recover, dict(choice, ticket="stale"))[0] == 409, "stale recovery request rejected")
     check(post("/api/settings", {"movie_path": "changed"})[0] == 200, "change destination")
     check(post(recover, choice)[0] == 400, "changed destination prevents replay")
@@ -236,6 +249,43 @@ def main():
     check(not timing["copied"], "same-volume transfer reported without a copy")
     check("recovery" not in j and not os.path.exists(os.path.join(CFG, "download.json")),
           "successful download clears recovery")
+
+    print("[cancel interrupted download after restart]")
+    with open(os.path.join(CFG, "saverrLog.txt")) as f:
+        check('User selected Resume for download "slow-movie.mkv"' in f.read(), "manual resume logged")
+    # Keep the completed original so the new transfer has a different destination.
+    original = os.path.join(DL, "movies", "slow-movie.mkv")
+    saved = original + ".saved"
+    os.rename(original, saved)
+    check(post("/api/download", {"media_type": "movie", "scope": "item", "id": "15"})[0] == 200,
+          "start transfer to cancel")
+    for _ in range(100):
+        if os.path.exists(part) and os.path.getsize(part) > 60000:
+            break
+        time.sleep(0.05)
+    app.terminate()
+    app.wait(15)
+    os.rename(saved, original)
+    other = part + ".other.part"
+    with open(other, "wb") as f:
+        f.write(b"unrelated")
+    app = start_app()
+    pending = req("GET", "/api/download/status")[1]["recovery"]
+    choice = {"ticket": pending["ticket"], "action": "cancel"}
+    check(post(recover, dict(choice, ticket="stale"))[0] == 409 and os.path.exists(part),
+          "stale cancel cannot delete the partial")
+    check(post(recover, choice)[0] == 200, "cancel from the recovery prompt")
+    check(not os.path.exists(part) and not os.path.exists(part + ".meta"), "cancel removes both staging files")
+    check(not os.path.exists(os.path.join(CFG, "download.json")) and
+          "recovery" not in req("GET", "/api/download/status")[1], "cancel clears persisted recovery")
+    check(post(recover, choice)[0] == 409, "consumed cancel ticket cannot be replayed")
+    with open(original, "rb") as f:
+        check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000), "completed file preserved")
+    with open(other, "rb") as f:
+        check(f.read() == b"unrelated", "unrelated partial preserved")
+    os.remove(other)
+    with open(os.path.join(CFG, "saverrLog.txt")) as f:
+        check(f.read().count('User selected Cancel for download "slow-movie.mkv"') == 1, "successful cancel logged once")
 
     print("[automatic recovery after a forced stop]")
     os.remove(os.path.join(DL, "movies", "slow-movie.mkv"))

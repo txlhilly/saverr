@@ -114,7 +114,7 @@ async function until(fn, ms = 15000) {
   $('opt-ssl').checked = false; change('opt-ssl');
   await sleep(200);
   check(/Use HTTPS/.test($('opt-ssl').parentElement.textContent) && !/SSL required/.test($('settings').textContent), 'HTTPS option labelled clearly');
-  check(/Log errors to a file/.test($('opt-log').parentElement.textContent), 'log option labelled clearly');
+  check(/Log errors and download actions to a file/.test($('opt-log').parentElement.textContent), 'log option labelled clearly');
   check($('settings').querySelector('footer a').href === 'https://github.com/txlhilly/saverr', 'Help link points at this project');
   $('manual-server').value = '10.9.9.9:32400'; $('manual-token').value = '';
   click('btn-manual');

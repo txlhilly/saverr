@@ -1,6 +1,6 @@
 [package]
 name = "saverr"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Saverr: Web UI to download media from a Plex server"

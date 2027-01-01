@@ -307,6 +307,10 @@ def main():
     check(j2["state"] == "paused" and j2["bytes_done"] == frozen and 0 < frozen < 2_000_000, f"paused and frozen at {frozen} bytes")
     part_files = [f for f in tree() if f.endswith(".part")]
     check(len(part_files) == 1, f"partial file kept while paused: {part_files}")
+    # Reuse this real partial and its metadata for the cancellation race below.
+    paused_path = part_files[0]
+    paused_data = read(paused_path)
+    paused_meta = read(paused_path + ".meta")
     check(call("POST", "/api/download/resume")[0] == 200, "resume accepted")
     j = wait_job()
     check(j["state"] == "completed", f"resumed download completed ({j['state']} {j['message']})")
@@ -328,6 +332,44 @@ def main():
     check(j["state"] == "cancelled", "job cancelled")
     check("slow-movie.mkv" not in tree() and not [f for f in tree() if f.endswith(".part")], "partial file deleted on cancel")
     check(call("POST", "/api/download/cancel")[0] == 409, "cancel with nothing running -> 409")
+
+    print("[cancel while waiting for Plex]")
+    mock = f"http://127.0.0.1:{MOCK_PORT}"
+    for phase, collision in (("metadata", False), ("parts", True), ("parts", False)):
+        if phase == "parts":
+            # Same path, server and size. Only the Plex part identity differs.
+            sidecar = paused_meta
+            if collision:
+                sidecar = json.dumps(dict(json.loads(paused_meta),
+                                          key="/library/parts/999/1/slow-movie.mkv")).encode()
+            path = os.path.join(DL, paused_path)
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "wb") as f:
+                f.write(paused_data)
+            with open(path + ".meta", "wb") as f:
+                f.write(sidecar)
+        urllib.request.urlopen(f"{mock}/__control?delay={phase}", timeout=3).close()
+        code, _, _ = call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "15"})
+        check(code == 200, f"started job for delayed {phase}")
+        for _ in range(50):
+            with urllib.request.urlopen(f"{mock}/__stats", timeout=3) as response:
+                if json.load(response).get("waiting") == phase:
+                    break
+            time.sleep(0.05)
+        else:
+            raise TimeoutError(f"mock never received {phase} request")
+        check(call("POST", "/api/download/cancel")[0] == 200, f"cancel accepted during {phase}")
+        cancelled = wait_job(timeout=3)
+        check(cancelled["state"] == "cancelled", f"cancelled before {phase} response")
+        if collision:
+            check(paused_path in tree() and paused_path + ".meta" in tree() and
+                  read(paused_path) == paused_data and read(paused_path + ".meta") == sidecar,
+                  "cancel before headers preserves unrelated same-name partial and metadata byte-for-byte")
+            check(bool(cancelled["message"]), "skipped cleanup reported to the user")
+        elif phase == "parts":
+            check(paused_path not in tree() and paused_path + ".meta" not in tree(),
+                  "cancel before headers removes matching partial and metadata")
+        check("slow-movie.mkv" not in tree(), "no cancelled download published")
 
     print("[per-media-type folders]")
     _, s, _ = call("GET", "/api/settings")
@@ -430,13 +472,19 @@ def main():
     psize = os.path.getsize(os.path.join(DL, "incomplete", "movies", "stall.mkv.part"))
     check(10000 <= psize < 100_000, f"partial holds the bytes received so far ({psize})")
     check(j["recovery"]["state"] == "failed", "failed partial offers recovery")
-    choice = {"ticket": j["recovery"]["ticket"], "dismiss": True}
-    check(call("POST", "/api/download/recover", choice)[0] == 200, "dismiss failed transfer prompt")
-    check("recovery" not in call("GET", "/api/download/status")[1], "dismissed prompt stays hidden")
-    check(os.path.getsize(os.path.join(DL, "incomplete", "movies", "stall.mkv.part")) == psize,
-          "dismissal preserves partial file")
+    choice = {"ticket": j["recovery"]["ticket"], "action": "cancel"}
+    meta = os.path.join(DL, "incomplete", "movies", "stall.mkv.part.meta")
+    with open(meta) as f:
+        original = json.load(f)
+    with open(meta, "w") as f:
+        json.dump(dict(original, key="/library/parts/999/1/other.mkv"), f)
+    check(call("POST", "/api/download/recover", choice)[0] == 409, "refuse to cancel a different partial")
+    check(os.path.getsize(meta[:-5]) == psize and "recovery" in call("GET", "/api/download/status")[1],
+          "identity mismatch keeps the partial and prompt")
+    with open(meta, "w") as f:
+        json.dump(original, f)
     urllib.request.urlopen(f"http://127.0.0.1:{MOCK_PORT}/__control?stall_off=1")
-    call("POST", "/api/download", {"media_type": "movie", "scope": "item", "id": "43"})
+    check(call("POST", "/api/download/recover", dict(choice, action="resume"))[0] == 200, "resume failed partial")
     j = wait_job()
     check(j["state"] == "completed" and read("movies", "stall.mkv") == expected("/library/parts/143/1/stall.mkv", 100_000), "next attempt resumed the kept partial; byte-exact")
     check(psize in mock_stats()["ranges"], f"resume started at byte {psize}, where the partial ended")

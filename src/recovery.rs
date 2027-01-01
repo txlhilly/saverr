@@ -29,6 +29,11 @@ pub struct Pending {
     pub base: PathBuf,
     pub title: String,
     pub file: String,
+    // Older recovery records only stored the display name.
+    #[serde(default)]
+    pub relative_file: Option<PathBuf>,
+    #[serde(default)]
+    pub part_key: Option<String>,
     pub size: Option<u64>,
     pub state: State,
 }
@@ -65,6 +70,13 @@ impl Store {
 
     pub fn get(&self) -> Option<Pending> {
         self.current.lock().unwrap().clone()
+    }
+
+    pub fn clear(&self) -> Result<()> {
+        let mut guard = self.current.lock().unwrap();
+        blocking(|| self.write(None))?;
+        *guard = None;
+        Ok(())
     }
 
     pub fn replace(&self, next: Option<Pending>) {

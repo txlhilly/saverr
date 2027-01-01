@@ -406,6 +406,16 @@ impl Logger {
 
     pub fn error(&self, msg: &str) {
         tracing::error!("{msg}");
+        self.log_to_file(msg);
+    }
+
+    pub fn download_action(&self, action: &str, file: &str) {
+        let msg = format!("User selected {action} for download {file:?}");
+        tracing::info!("{msg}");
+        self.log_to_file(&msg);
+    }
+
+    fn log_to_file(&self, msg: &str) {
         if self.settings.get().logging {
             let line = format!("{}: {}\n", chrono::Local::now().format("%Y-%m-%d %H:%M:%S"), msg);
             blocking(|| self.append(&line));

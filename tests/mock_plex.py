@@ -178,12 +178,23 @@ class H(BaseHTTPRequestHandler):
         if path == "/__stats":
             return self.send_json(STATS)
         if path == "/__control":
+            STATS["delay"] = q.get("delay", [""])[0]
+            STATS["waiting"] = ""
             STATS["stall_off"] = q.get("stall_off", ["0"])[0] == "1"
             return self.send_json({"ok": True})
 
         # ---- PMS (token required) ----
         if self.headers.get("X-Plex-Token") != SERVER_TOKEN:
             return self.deny(401)
+
+        # Hold the next matching request before sending any headers.
+        delay = STATS.get("delay")
+        if delay in ("metadata", "parts") and path.startswith(f"/library/{delay}/"):
+            STATS["delay"] = ""
+            STATS["waiting"] = delay
+            time.sleep(8)
+            self.close_connection = True
+            return
 
         if path == "/":
             return self.send_json({"MediaContainer": {"friendlyName": "Mock Plex", "version": "1.99.0"}})

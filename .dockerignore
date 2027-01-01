@@ -1,8 +1,12 @@
 target
 .git
-tests
+# Legacy Docker builders use this file even for tests/Dockerfile.
+tests/*
+!tests/*.py
 config
 downloads
 *.md
 .env
 secrets
+*.ffs_db
+**/*.ffs_db

@@ -10,7 +10,7 @@ async function open(session, configured = true) {
   const elements = {};
   for (const [, tag, id] of html.matchAll(/<([^>]*?\bid="([^"]+)"[^>]*)>/g)) {
     elements[id] = { hidden: /\bhidden\b/.test(tag), checked: /\bchecked\b/.test(tag),
-      value: '', focus() {}, addEventListener() {}, select() { this.selected = true; },
+      value: '', removeAttribute(key) { delete this[key]; }, focus() {}, addEventListener() {}, select() { this.selected = true; },
       classList: { remove() {}, toggle() {} }, replaceChildren() {},
       setSelectionRange(start, end) { this.range = [start, end]; } };
   }
@@ -22,7 +22,7 @@ async function open(session, configured = true) {
   let reloads = 0;
   const document = { querySelectorAll: () => [], addEventListener() {}, getElementById: id => elements[id] };
   const context = {
-    document, location: { reload() { reloads++; } },
+    document, AbortController, setTimeout, clearTimeout, setInterval, clearInterval, location: { reload() { reloads++; } },
     fetch: async (url, init) => {
       requests.push({ url, ...init });
       const payload = {
@@ -130,5 +130,33 @@ async function open(session, configured = true) {
   local.elements['opt-local'].checked = false;
   await local.elements['local-save'].onclick();
   assert.equal(local.reloads(), 1);
-  console.log('Saverr access and diagnostic UI checks passed');
+  const { context, elements } = await open({ local: true });
+  assert.ok(!html.includes('id="link-code"'));
+  const pin = { id: 5, code: 'TEST-PIN', auth_url: 'https://app.plex.tv/auth#?code=TEST-PIN' };
+  let poll;
+  context.setTimeout = fn => { poll = fn; return 1; };
+  context.clearTimeout = () => { poll = null; };
+  let approved = false;
+  context.fetch = async (url, init) => {
+    assert.equal(init.method, 'POST');
+    if (url === '/api/auth/pin') return { ok: true, json: async () => pin };
+    assert.equal(url, '/api/auth/pin/check');
+    assert.deepEqual(JSON.parse(init.body), { id: pin.id, code: pin.code });
+    return { ok: true, json: async () => ({ linked: approved, user: 'tester' }) };
+  };
+  await context.linkPlex();
+  assert.equal(elements['link-url'].href, pin.auth_url);
+  assert.equal(elements['link-status'].textContent, 'Waiting for authorization…');
+  assert.ok(!elements['link-box'].hidden);
+  assert.ok(!Object.values(elements).some(el => el.textContent?.includes(pin.code)));
+  await poll();
+  assert.ok(!elements['link-box'].hidden);
+  approved = true;
+  await poll();
+  assert.equal(elements['link-status'].textContent, 'Linked as tester');
+  assert.ok(elements['link-box'].hidden && !elements['link-url'].href && !poll);
+  await context.linkPlex();
+  context.stopPinPolling();
+  assert.ok(elements['link-box'].hidden && !elements['link-url'].href && !poll);
+  console.log('Saverr access, Plex linking and diagnostic UI checks passed');
 })().catch(error => { console.error(error); process.exitCode = 1; });

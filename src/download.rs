@@ -239,11 +239,14 @@ impl DownloadManager {
         Self { current: Mutex::new(None), recovery: Store::open(dir, &logger), logger, tuning }
     }
 
-    pub fn dismiss(&self, ticket: &str) -> Result<()> {
-        let cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
+    pub fn cancel_pending(&self, pending: &Pending, root: &Path) -> Result<()> {
+        // Serialize deletion with job starts, including a resume from another tab.
+        let mut cur = self.current.lock().unwrap_or_else(|e| e.into_inner());
         anyhow::ensure!(!cur.as_ref().is_some_and(|j| j.lock().state.is_active()), "A download is active");
-        self.check_ticket(ticket)?;
-        self.recovery.replace(None);
+        self.check_ticket(&pending.ticket)?;
+        crate::config::blocking(|| remove_pending_files(pending, root))?;
+        self.recovery.clear()?;
+        *cur = None;
         Ok(())
     }
 
@@ -308,7 +311,7 @@ impl DownloadManager {
         let current = self.current.lock().unwrap_or_else(|e| e.into_inner());
         let job = current.as_ref().ok_or_else(|| anyhow!("No download in progress"))?;
         let state = job.lock().state;
-        if !allowed.contains(&state) {
+        if *job.ctl.borrow() == Ctl::Cancel || !allowed.contains(&state) {
             bail!("That action is not available while the download is {:?}", state);
         }
         if wanted == Ctl::Run && state == JobState::Paused {
@@ -319,6 +322,11 @@ impl DownloadManager {
             Ctl::Pause => { self.recovery.transition(RecoveryState::Running, RecoveryState::Paused); }
             Ctl::Run => { self.recovery.transition(RecoveryState::Paused, RecoveryState::Running); }
             Ctl::Cancel => self.recovery.replace(None),
+        }
+        if wanted != Ctl::Pause {
+            let file = job.lock().current_file.clone();
+            let action = if wanted == Ctl::Cancel { "Cancel" } else { "Resume" };
+            self.logger.download_action(action, if file.is_empty() { "(preparing)" } else { &file });
         }
         Ok(())
     }
@@ -434,7 +442,11 @@ async fn run_job<F>(
     let tuning = &manager.tuning;
     let recovery = &manager.recovery;
     // 1. Resolve what to download.
-    let plan = match plan.await {
+    let Some(result) = until_cancelled(&rx, plan).await else {
+        job.finish(JobState::Cancelled, String::new());
+        return;
+    };
+    let plan = match result {
         Ok(p) => p,
         Err(e) => {
             logger.error(&format!("download planning failed: {e:#}"));
@@ -455,6 +467,10 @@ async fn run_job<F>(
     let mut skipped = 0usize;
     let mut reserved = HashSet::new();
     for f in &plan.files {
+        if *rx.borrow() == Ctl::Cancel {
+            job.finish(JobState::Cancelled, String::new());
+            return;
+        }
         let size = f.size.filter(|s| *s > 0);
         if incomplete_dir == download_dir.join(crate::config::INCOMPLETE_DIR)
             && f.rel_path.components().next().is_some_and(|p| {
@@ -526,14 +542,20 @@ async fn run_job<F>(
 
     // 3. Check there is room, then transfer.
     job.lock().message = "Checking partial downloads and available disk space…".into();
-    if let Err(e) = check_free_space(&tasks, &download_dir, &incomplete_dir, &server.source_id()).await {
+    let source = server.source_id();
+    let check = check_free_space(&tasks, &download_dir, &incomplete_dir, &source);
+    let Some(result) = until_cancelled(&rx, check).await else {
+        job.finish(JobState::Cancelled, String::new());
+        return;
+    };
+    if let Err(e) = result {
         job.finish(JobState::Failed, format!("{e}"));
         return;
     }
     let client = server.streaming_client().clone();
     let mut cancelled = false;
     let mut failure: Option<anyhow::Error> = None;
-    let mut current_part: Option<PathBuf> = None;
+    let mut current_task: Option<&FileTask> = None;
 
     'files: for task in &tasks {
         let file = {
@@ -542,11 +564,13 @@ async fn run_job<F>(
             i.bytes_current = 0;
             i.current_file.clone()
         };
-        current_part = Some(task.temp.clone());
+        current_task = Some(task);
         recovery.replace(Some(Pending {
             ticket: uuid::Uuid::new_v4().to_string(),
             request: request.clone(), source: server.source_id(), base: download_dir.clone(),
             title: plan.title.clone(), file, size: task.size,
+            relative_file: task.dest.strip_prefix(&download_dir).ok().map(Path::to_owned),
+            part_key: Some(task.part_key.clone()),
             state: RecoveryState::Running,
         }));
         let mut extra_resume = auto_resume;
@@ -607,15 +631,20 @@ async fn run_job<F>(
                 }
             }
         }
-        current_part = None;
+        current_task = None;
     }
 
-    // 4. Wrap up. Only Cancel (or a file that does not exist) deletes the partial file; a failure keeps it
-    // so the next attempt can resume.
+    // A cancellation may arrive before any bytes are written. A pre-existing
+    // partial at this path can belong to a different server or media item.
+    let mut cancel_message = String::new();
     if cancelled {
-        if let Some(p) = &current_part {
-            if let Ok((_dir, pinned)) = pin_parent(p, false) {
-                discard_part(&pinned).await;
+        if let Some(task) = current_task {
+            let cleanup = crate::config::blocking(|| {
+                remove_verified_partial(&task.temp, &source, &task.part_key, task.size)
+            });
+            if let Err(e) = cleanup {
+                logger.error(&format!("Cancelled download: partial cleanup skipped or incomplete: {e:#}"));
+                cancel_message = "Could not verify or fully remove the partial download. Check the Saverr logs.".into();
             }
         }
     }
@@ -625,11 +654,11 @@ async fn run_job<F>(
 
     if cancelled {
         recovery.replace(None);
-        job.finish(JobState::Cancelled, String::new());
+        job.finish(JobState::Cancelled, cancel_message);
     } else if let Some(e) = failure {
         let msg = if e.downcast_ref::<DlError>().is_some() { format!("{e}") } else { format!("{e:#}") };
         logger.error(&format!("download failed: {e:#}"));
-        let kept = current_part.as_ref().is_some_and(|p| p.exists());
+        let kept = current_task.is_some_and(|task| task.temp.exists());
         if kept {
             recovery.transition(RecoveryState::Running, RecoveryState::Failed);
         } else {
@@ -642,6 +671,17 @@ async fn run_job<F>(
         tracing::info!("download completed: {} ({} files, {})", plan.title, tasks.len(), crate::util::byte_size(bytes));
         recovery.replace(None);
         job.finish(JobState::Completed, String::new());
+    }
+}
+
+// Only wrap work that can be dropped safely. A separate receiver leaves pause
+// notifications pending for the transfer loop.
+async fn until_cancelled<F: std::future::Future>(rx: &watch::Receiver<Ctl>, work: F) -> Option<F::Output> {
+    let mut control = rx.clone();
+    tokio::select! {
+        biased;
+        _ = control.wait_for(|state| *state == Ctl::Cancel) => None,
+        result = work => Some(result),
     }
 }
 
@@ -721,6 +761,62 @@ struct ResumeMeta {
     key: String,
     size: Option<u64>,
     validator: Option<String>,
+}
+
+// Never accept a path from the browser or search by basename. Keep the parent
+// pinned until both unlinks finish, and retain the recovery ticket on failure.
+fn remove_pending_files(p: &Pending, root: &Path) -> Result<()> {
+    use std::path::Component;
+    let base = p.base.strip_prefix(root).context("Download root has changed")?;
+    let rel = p.relative_file.as_deref().context("Missing partial file location")?;
+    let key = p.part_key.as_deref().context("Missing partial file identity")?;
+    anyhow::ensure!(base.components().chain(rel.components()).all(|c| matches!(c, Component::Normal(_)))
+        && rel.file_name() == Some(std::ffi::OsStr::new(&p.file)), "Invalid partial file location");
+    let target = root.join(crate::config::INCOMPLETE_DIR).join(base).join(rel);
+    remove_verified_partial(&part_path(&target), &p.source, key, p.size)
+}
+
+// Both active and recovered cancellations use the same ownership check.
+fn remove_verified_partial(path: &Path, source: &str, key: &str, size: Option<u64>) -> Result<()> {
+    use std::io::{ErrorKind, Read};
+    let dir = match Dir::open(path.parent().context("Missing parent")?, false) {
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        result => result?,
+    };
+    let part = dir.path.join(path.file_name().context("Missing partial filename")?);
+    let meta = meta_path(&part);
+    let exists = |path: &Path| -> Result<bool> {
+        let info = match std::fs::symlink_metadata(path) {
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(false),
+            result => result?,
+        };
+        anyhow::ensure!(info.is_file(), "Refusing to remove a non-regular file");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            anyhow::ensure!(info.nlink() == 1, "Refusing to remove a linked file");
+        }
+        Ok(true)
+    };
+    let has_part = exists(&part)?;
+    if !exists(&meta)? {
+        anyhow::ensure!(!has_part, "Cannot verify this partial file. Its metadata is missing.");
+        return Ok(());
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = opts.read(true).open(&meta)?;
+    anyhow::ensure!(file.metadata()?.len() <= 16384, "Invalid partial file metadata");
+    let m: ResumeMeta = serde_json::from_reader(file.take(16384)).context("Invalid partial file metadata")?;
+    anyhow::ensure!(m.version == 1 && m.source == source && m.key == key && m.size == size,
+        "Partial file belongs to a different download. No files removed.");
+    if has_part { std::fs::remove_file(part)?; }
+    std::fs::remove_file(meta)?;
+    Ok(())
 }
 
 async fn resume_meta(part: &Path, source: &str, key: &str, size: Option<u64>) -> Option<ResumeMeta> {
@@ -1029,7 +1125,11 @@ async fn download_file(
                 req = req.header(reqwest::header::IF_RANGE, value);
             }
         }
-        let r = match tokio::time::timeout(START_TIMEOUT, req.send()).await {
+        let request = tokio::time::timeout(START_TIMEOUT, req.send());
+        let Some(response) = until_cancelled(rx, request).await else {
+            return Ok(FileOutcome::Cancelled);
+        };
+        let r = match response {
             Err(_) => {
                 return Err(transient(anyhow!(
                     "Timed out: the server did not start the download within {} seconds",
@@ -1122,11 +1222,7 @@ async fn download_file(
                         file.sync_all().await.ok();
                         return Ok(FileOutcome::Paused);
                     }
-                    Ctl::Cancel => {
-                        drop(file);
-                        discard_part(&part).await;
-                        return Ok(FileOutcome::Cancelled);
-                    }
+                    Ctl::Cancel => return Ok(FileOutcome::Cancelled),
                 }
             }
             chunk = tokio::time::timeout(stall, stream.next()) => {
@@ -1288,6 +1384,25 @@ fn remove_empty_dirs(root: &Path) {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn cancellation_interrupts_pending_work_and_preserves_pause() {
+        let (tx, mut rx) = watch::channel(Ctl::Run);
+        tx.send_replace(Ctl::Pause);
+        assert_eq!(until_cancelled(&rx, async { 42 }).await, Some(42));
+        assert!(rx.has_changed().unwrap());
+        rx.borrow_and_update();
+        let pending = until_cancelled(&rx, std::future::pending::<()>());
+        let cancel = async {
+            tokio::task::yield_now().await;
+            tx.send_replace(Ctl::Cancel);
+        };
+        let (result, _) = tokio::time::timeout(Duration::from_secs(2), async {
+            tokio::join!(pending, cancel)
+        }).await.unwrap();
+        assert!(result.is_none());
+        assert!(until_cancelled(&rx, async { 42 }).await.is_none());
+    }
+
     fn test_job() -> Arc<Job> {
         let now = Instant::now();
         let (tx, _rx) = watch::channel(Ctl::Run);
@@ -1435,6 +1550,33 @@ mod tests {
         discard_part(&part).await;
         assert!(!part.exists() && !meta_path(&part).exists());
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cancel_requires_matching_partial_metadata() {
+        let base = std::env::temp_dir().join(format!("saverr-cancel-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&base).unwrap();
+        let part = base.join("shared.mkv.part");
+        let meta = meta_path(&part);
+        let key = "/library/parts/1/1/shared.mkv";
+        let cancel = || remove_verified_partial(&part, "server", key, Some(10));
+        assert!(cancel().is_ok());
+        std::fs::write(&part, b"abc").unwrap();
+        assert!(cancel().is_err());
+        std::fs::write(&meta, b"invalid").unwrap();
+        assert!(cancel().is_err());
+        let saved = serde_json::to_vec(&ResumeMeta {
+            version: 1, source: "server".into(), key: key.into(), size: Some(10), validator: None,
+        }).unwrap();
+        std::fs::write(&meta, &saved).unwrap();
+        assert!(remove_verified_partial(&part, "other", key, Some(10)).is_err());
+        assert!(remove_verified_partial(&part, "server", "other", Some(10)).is_err());
+        assert!(remove_verified_partial(&part, "server", key, Some(11)).is_err());
+        assert_eq!(std::fs::read(&part).unwrap(), b"abc");
+        assert_eq!(std::fs::read(&meta).unwrap(), saved);
+        cancel().unwrap();
+        assert!(!part.exists() && !meta.exists());
+        std::fs::remove_dir(base).unwrap();
     }
 
     #[test]

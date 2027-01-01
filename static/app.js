@@ -19,12 +19,19 @@ const S = {
   configured: false,
   job: null,       // last download snapshot
   timer: null,
+  selection: 0,
+  submitting: false,
+  polling: false,
+  failures: 0,
+  restoredTimer: null,
+  statusVersion: 0,
 };
 
 // ---------- helpers ----------
 
 async function api(path, opts = {}) {
   const init = { method: opts.method || 'GET', headers: {} };
+  if (opts.signal) init.signal = opts.signal;
   // Required by the server on every state-changing request (blocks requests forged by other websites).
   if (init.method !== 'GET') init.headers['X-Saverr-Request'] = '1';
   if (opts.body !== undefined) {
@@ -103,7 +110,7 @@ function describe(item) {
 function jobIsActive() { return !!(S.job && S.job.active); }
 
 function refreshDownloadButton() {
-  const ready = S.item && !jobIsActive() && (S.type === 'movie' || $('episodes').options.length > 0);
+  const ready = !S.submitting && !jobIsActive() && buildDownloadRequest();
   $('btn-download').disabled = !ready;
 }
 
@@ -125,6 +132,7 @@ function selectType(type) {
 }
 
 function resetResults() {
+  S.selection++;
   S.results = []; S.item = null; S.parents = []; S.children = [];
   setOptions($('results'), []);
   $('results').disabled = true;
@@ -139,9 +147,11 @@ async function doSearch() {
   resetResults();
   hideFinishedJob();
   if (!q) { setOptions($('results'), [{ label: 'Enter something to search for', value: '' }]); return; }
+  const selection = S.selection;
   setOptions($('results'), [{ label: 'Searching ...', value: '' }]);
   try {
     const data = await api(`/search?type=${encodeURIComponent(S.type)}&q=${encodeURIComponent(q)}`);
+    if (selection !== S.selection) return;
     S.results = data.items;
     if (!S.results.length) {
       setOptions($('results'), [{ label: 'No results found!', value: '' }]);
@@ -154,6 +164,7 @@ async function doSearch() {
     $('results').disabled = false;
     if (S.results.length === 1) onResultChange();
   } catch (e) {
+    if (selection !== S.selection) return;
     setOptions($('results'), [{ label: 'Error! Check settings/token/server status?', value: '' }]);
     showBanner(e.message, true);
   }
@@ -161,14 +172,16 @@ async function doSearch() {
 
 async function onResultChange() {
   hideFinishedJob();
+  const selection = ++S.selection;
   const v = $('results').value;
-  if (v === '') return;
-  const item = S.results[Number(v)];
-  if (!item) return;
+  const item = v === '' ? null : S.results[Number(v)];
   S.item = item;
   S.parents = []; S.children = [];
   setOptions($('seasons'), []);
   setOptions($('episodes'), []);
+  clearInfo();
+  refreshDownloadButton();
+  if (!item) return;
   showInfo(describe(item));
   const thumb = $('thumb');
   thumb.src = item.has_thumb ? `/api/thumb?id=${encodeURIComponent(item.id)}` : '/img/loading.png';
@@ -178,7 +191,7 @@ async function onResultChange() {
   if (S.type === 'movie') return;
   try {
     const data = await api(`/children?id=${encodeURIComponent(item.id)}`);
-    if (S.item !== item) return; // selection changed while loading
+    if (selection !== S.selection) return;
     S.parents = data.items;
     const opts = S.parents.map((p, i) => ({ label: p.title, value: String(i) }));
     if (S.parents.length >= 2) {
@@ -187,16 +200,21 @@ async function onResultChange() {
     setOptions($('seasons'), opts, S.parents.length >= 2 ? 1 : 0);
     await onParentChange();
   } catch (e) {
-    showBanner(e.message, true);
+    if (selection === S.selection) showBanner(e.message, true);
   }
 }
 
 async function onParentChange() {
+  const selection = ++S.selection;
   hideFinishedJob();
   const item = S.item;
   const v = $('seasons').value;
   const isShow = S.type === 'show';
   S.children = [];
+  setOptions($('episodes'), []);
+  clearInfo();
+  refreshDownloadButton();
+  if (!item || v === '') return;
   if (v === 'all') {
     setOptions($('episodes'), [{ label: isShow ? 'All Episodes' : 'All Tracks', value: 'all' }]);
     showInfo({
@@ -211,7 +229,7 @@ async function onParentChange() {
   if (!parent) { setOptions($('episodes'), []); refreshDownloadButton(); return; }
   try {
     const data = await api(`/children?id=${encodeURIComponent(parent.id)}`);
-    if (S.item !== item || $('seasons').value !== v) return;
+    if (selection !== S.selection) return;
     S.children = data.items;
     const opts = S.children.map((c, i) => ({
       label: isShow ? `${c.index ?? i + 1} - ${c.title}` : c.title,
@@ -227,7 +245,7 @@ async function onParentChange() {
     $('thumb').hidden = !item.has_thumb;
     onChildChange();
   } catch (e) {
-    showBanner(e.message, true);
+    if (selection === S.selection) showBanner(e.message, true);
   }
 }
 
@@ -250,33 +268,44 @@ function onChildChange() {
 // ---------- downloads ----------
 
 function buildDownloadRequest() {
+  if (!S.item || $('results').value === '' || S.results[Number($('results').value)] !== S.item) return null;
   if (S.type === 'movie') return { media_type: 'movie', scope: 'item', id: S.item.id };
   const parentVal = $('seasons').value;
   const childVal = $('episodes').value;
-  if (parentVal === 'all') return { media_type: S.type, scope: 'all', id: S.item.id };
+  if (!parentVal || !childVal) return null;
+  if (parentVal === 'all' && childVal === 'all' && S.parents.length >= 2) return { media_type: S.type, scope: 'all', id: S.item.id };
   const parent = S.parents[Number(parentVal)];
-  if (childVal === 'all') return { media_type: S.type, scope: 'season', id: parent.id };
+  if (!parent || !S.children.length) return null;
+  if (childVal === 'all' && S.children.length >= 2) return { media_type: S.type, scope: 'season', id: parent.id };
+  if (!S.children[Number(childVal)]) return null;
   return { media_type: S.type, scope: 'item', id: S.children[Number(childVal)].id };
 }
 
 async function startDownload() {
+  const body = buildDownloadRequest();
+  if (!body || S.submitting || jobIsActive()) return;
+  S.submitting = true;
+  S.statusVersion++;
   const dlTitle = $('dl-title');
   $('dl').hidden = false;
   dlTitle.className = 'dl-title';
   dlTitle.textContent = 'Preparing download';
   $('dl-progress').className = 'dl-progress';
   $('dl-progress').textContent = 'Creating missing folders and checking write permissions…';
-  $('btn-recover').hidden = $('btn-dismiss').hidden = true;
+  $('btn-recover').hidden = $('btn-cancel-recovery').hidden = true;
   $('bar').hidden = $('btn-pause').hidden = $('btn-cancel').hidden = true;
   $('btn-download').disabled = true;
   try {
-    await api('/download', { method: 'POST', body: buildDownloadRequest() });
+    await api('/download', { method: 'POST', body });
     S.job = { active: true, state: 'preparing' };
+    S.submitting = false;
     startPolling();
   } catch (e) {
     dlTitle.className = 'dl-title bad';
     dlTitle.textContent = e.message;
     $('dl-progress').textContent = '';
+  } finally {
+    S.submitting = false;
     refreshDownloadButton();
   }
 }
@@ -284,20 +313,44 @@ async function startDownload() {
 function startPolling() {
   if (S.timer) return;
   S.timer = setInterval(pollStatus, 1000);
-  pollStatus();
+  return pollStatus();
 }
 
 // Do not poll the server while the tab is in the background; catch up as soon as it is shown again.
 document.addEventListener('visibilitychange', () => { if (!document.hidden && S.timer) pollStatus(); });
 
 async function pollStatus() {
-  if (document.hidden) return;
+  if (document.hidden || S.polling || S.submitting) return;
+  S.polling = true;
+  const version = S.statusVersion;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), 10000);
   try {
-    const j = await api('/download/status');
+    const j = await api('/download/status', { signal: controller.signal });
+    if (!j || !j.state) throw new Error('Missing download status');
+    if (version !== S.statusVersion) return;
+    if (S.failures >= 3) {
+      const notice = $('dl-connection');
+      notice.className = 'status ok';
+      notice.textContent = 'Reconnected to Saverr.';
+      S.restoredTimer = setTimeout(() => { notice.hidden = true; }, 3000);
+    }
+    S.failures = 0;
     S.job = j;
     renderJob(j);
     if (!j.active && S.timer) { clearInterval(S.timer); S.timer = null; }
-  } catch (_) { /* transient; keep polling */ }
+  } catch (_) {
+    if (version === S.statusVersion && ++S.failures === 3) {
+      clearTimeout(S.restoredTimer);
+      const notice = $('dl-connection');
+      notice.className = 'status bad';
+      notice.textContent = 'Connection to Saverr lost. Retrying… A download may still be running.';
+      notice.hidden = false;
+    }
+  } finally {
+    clearTimeout(timeout);
+    S.polling = false;
+  }
 }
 
 function renderJob(j) {
@@ -308,7 +361,7 @@ function renderJob(j) {
   const pause = $('btn-pause');
   const cancel = $('btn-cancel');
 
-  $('btn-recover').hidden = $('btn-dismiss').hidden = !j.recovery;
+  $('btn-recover').hidden = $('btn-cancel-recovery').hidden = !j.recovery;
   if (j.recovery) {
     const { title: name, file, size, state } = j.recovery;
     const label = name && name !== file ? name + ' — ' + file : file;
@@ -319,7 +372,7 @@ function renderJob(j) {
     const reason = j.message || (state === 'interrupted' ? 'Saverr stopped before this download finished.' :
       state === 'failed' ? 'The last download failed.' : 'This download was paused.');
     prog.textContent = reason + (size ? ' File size: ' + byteSize(size) + '.' : '') +
-      ' Resume this download? Dismissing keeps any partial file.';
+      ' Resume this download? Cancel deletes the partial file and keeps completed files.';
     bar.hidden = pause.hidden = cancel.hidden = true;
     refreshDownloadButton();
     return;
@@ -384,7 +437,7 @@ function renderJob(j) {
     case 'cancelled':
       title.className = 'dl-title bad';
       title.textContent = 'Download Cancelled!';
-      prog.textContent = '';
+      prog.textContent = j.message || '';
       bar.hidden = true; pause.hidden = true; cancel.hidden = true;
       break;
     case 'failed':
@@ -405,18 +458,30 @@ function hideFinishedJob() {
   }
 }
 
-async function recoverDownload(dismiss) {
+async function recoverDownload(action) {
   const pending = S.job?.recovery;
-  if (!pending) return;
-  $('btn-recover').disabled = $('btn-dismiss').disabled = true;
+  if (!pending || S.submitting) return;
+  if (action === 'cancel' && !confirm('Cancel this download and delete its partial file? Completed files will be kept.')) return;
+  S.submitting = true;
+  refreshDownloadButton();
+  $('btn-recover').disabled = $('btn-cancel-recovery').disabled = true;
   try {
-    await api('/download/recover', { method: 'POST', body: { ticket: pending.ticket, dismiss } });
-    if (dismiss) {
-      S.job = { active: false, state: 'idle' };
+    await api('/download/recover', { method: 'POST', body: { ticket: pending.ticket, action } });
+    if (action === 'cancel') {
+      S.job = { active: false, state: 'cancelled' };
       renderJob(S.job);
-    } else startPolling();
+    } else {
+      S.job = { active: true, state: 'preparing' };
+      renderJob(S.job);
+      S.submitting = false;
+      startPolling();
+    }
   } catch (e) { $('dl-progress').textContent = e.message; }
-  finally { $('btn-recover').disabled = $('btn-dismiss').disabled = false; }
+  finally {
+    S.submitting = false;
+    $('btn-recover').disabled = $('btn-cancel-recovery').disabled = false;
+    refreshDownloadButton();
+  }
 }
 
 async function togglePause() {
@@ -427,7 +492,7 @@ async function togglePause() {
 }
 
 async function cancelDownload() {
-  if (!confirm('Are you sure you want to cancel the download?\nAll non-completed files will be deleted!')) return;
+  if (!confirm('Are you sure you want to cancel the download?\nCompleted files are kept. Saverr will remove the partial file if it matches this transfer.')) return;
   try {
     await api('/download/cancel', { method: 'POST' });
     pollStatus();
@@ -539,35 +604,58 @@ async function openSettings() {
 }
 
 let pinTimer = null;
-function stopPinPolling() { if (pinTimer) { clearInterval(pinTimer); pinTimer = null; } }
+let linkAttempt = 0;
+function stopPinPolling() {
+  linkAttempt++;
+  clearTimeout(pinTimer);
+  pinTimer = null;
+  $('link-box').hidden = true;
+  $('link-url').removeAttribute('href');
+}
 
 async function linkPlex() {
   stopPinPolling();
+  const attempt = linkAttempt;
   const st = $('link-status');
-  status(st, 'Requesting code ...');
+  status(st, 'Connecting to Plex…');
   try {
     const pin = await api('/auth/pin', { method: 'POST' });
-    if (!/^https?:\/\//i.test(pin.auth_url)) throw new Error('Unexpected link from the server');
+    if (attempt !== linkAttempt) return;
+    if (!pin.auth_url.startsWith('https://app.plex.tv/auth#')) throw new Error('Unexpected link from the server');
     $('link-url').href = pin.auth_url;
-    $('link-code').textContent = pin.code;
     $('link-box').hidden = false;
-    status(st, 'Waiting for approval ...');
-    const started = Date.now();
-    pinTimer = setInterval(async () => {
-      if (Date.now() - started > 5 * 60 * 1000) { stopPinPolling(); status(st, 'Code expired. Try again.', 'bad'); return; }
+    status(st, 'Waiting for authorization…');
+    const expires = Date.now() + 5 * 60 * 1000;
+    async function checkApproval() {
+      if (attempt !== linkAttempt) return;
+      if (Date.now() >= expires) {
+        stopPinPolling();
+        status(st, 'Authorization expired. Try again.', 'bad');
+        return;
+      }
       try {
         const r = await api('/auth/pin/check', { method: 'POST', body: { id: pin.id, code: pin.code } });
-        if (r.linked) {
-          stopPinPolling();
-          $('link-box').hidden = true;
-          status(st, r.user ? `Linked as ${r.user}` : 'Plex account linked', 'ok');
+        if (attempt !== linkAttempt) return;
+        if (!r.linked) {
+          pinTimer = setTimeout(checkApproval, 2000);
+          return;
         }
-      } catch (e) { stopPinPolling(); status(st, e.message, 'bad'); }
-    }, 2000);
-  } catch (e) { status(st, e.message, 'bad'); }
+        stopPinPolling();
+        status(st, r.user ? `Linked as ${r.user}` : 'Plex account linked', 'ok');
+      } catch (e) {
+        if (attempt !== linkAttempt) return;
+        stopPinPolling();
+        status(st, e.message, 'bad');
+      }
+    }
+    pinTimer = setTimeout(checkApproval, 2000);
+  } catch (e) {
+    if (attempt === linkAttempt) status(st, e.message, 'bad');
+  }
 }
 
 async function saveToken() {
+  stopPinPolling();
   const st = $('link-status');
   status(st, 'Checking token ...');
   try {
@@ -685,8 +773,8 @@ async function startWorkspace() {
   $('btn-download').addEventListener('click', startDownload);
   $('btn-pause').addEventListener('click', togglePause);
   $('btn-cancel').addEventListener('click', cancelDownload);
-  $('btn-recover').addEventListener('click', () => recoverDownload(false));
-  $('btn-dismiss').addEventListener('click', () => recoverDownload(true));
+  $('btn-recover').addEventListener('click', () => recoverDownload('resume'));
+  $('btn-cancel-recovery').addEventListener('click', () => recoverDownload('cancel'));
   $('thumb').addEventListener('error', () => { $('thumb').src = '/img/loading.png'; });
 
   $('btn-settings').addEventListener('click', openSettings);
@@ -721,11 +809,7 @@ async function startWorkspace() {
   } catch (e) { showBanner(e.message, true); }
 
   // Pick up a download that is already running (for example after a page refresh).
-  try {
-    const j = await api('/download/status');
-    S.job = j;
-    if (j.state !== 'idle' || j.recovery) { renderJob(j); if (j.active) startPolling(); }
-  } catch (_) { /* ignore */ }
+  await startPolling();
 }
 
 async function init() {

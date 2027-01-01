@@ -626,17 +626,48 @@ pub async fn recover_at_startup(st: &AppState) {
 #[derive(Deserialize)]
 struct RecoveryChoice {
     ticket: String,
-    dismiss: bool,
+    action: RecoveryAction,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum RecoveryAction { Resume, Cancel }
+
 async fn recover_download(State(st): State<AppState>, Json(choice): Json<RecoveryChoice>) -> ApiResult<Value> {
-    if choice.dismiss {
-        st.downloads.dismiss(&choice.ticket).map_err(|e| ApiError::new(StatusCode::CONFLICT, e.to_string()))?;
-        return Ok(Json(json!({ "dismissed": true })));
-    }
-    let pending = st.downloads.recovery.get().filter(|p| p.ticket == choice.ticket)
+    let mut pending = st.downloads.recovery.get().filter(|p| p.ticket == choice.ticket)
         .ok_or_else(|| ApiError::new(StatusCode::CONFLICT, "The pending download changed. Refresh the page."))?;
-    begin_download(&st, pending.request.clone(), Some(&pending)).await
+    match choice.action {
+        RecoveryAction::Resume => {
+            let response = begin_download(&st, pending.request.clone(), Some(&pending)).await?;
+            st.logger.download_action("Resume", &pending.file);
+            Ok(response)
+        }
+        RecoveryAction::Cancel => {
+            // Legacy records have no relative path or part key. Reconstruct them
+            // only when Plex identifies one matching item in the original plan.
+            if pending.relative_file.is_none() || pending.part_key.is_none() {
+                let server = st.server()?;
+                let r = &pending.request;
+                if pending.source != server.source_id() || !crate::util::is_valid_id(&r.id) {
+                    return Err(ApiError::bad("Restore the original Plex server to verify this older download."));
+                }
+                let plan = server.plan(r.media_type, r.scope, &r.id).await.map_err(|e| upstream(&st, e))?;
+                let mut matches = plan.files.iter().filter(|f| f.size == pending.size &&
+                    (r.scope == crate::plex::Scope::Item ||
+                        f.rel_path.file_name() == Some(std::ffi::OsStr::new(&pending.file))));
+                let file = matches.next().filter(|_| matches.next().is_none())
+                    .ok_or_else(|| ApiError::bad("Cannot uniquely identify this older partial file. Nothing removed."))?;
+                pending.relative_file = Some(if r.scope == crate::plex::Scope::Item {
+                    std::path::PathBuf::from(&pending.file)
+                } else { file.rel_path.clone() });
+                pending.part_key = Some(file.part_key.clone());
+            }
+            st.downloads.cancel_pending(&pending, &st.cfg.download_dir)
+                .map_err(|e| ApiError::new(StatusCode::CONFLICT, e.to_string()))?;
+            st.logger.download_action("Cancel", &pending.file);
+            Ok(Json(json!({ "cancelled": true })))
+        }
+    }
 }
 
 async fn download_status(State(st): State<AppState>) -> Json<Value> {

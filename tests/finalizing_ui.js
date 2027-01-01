@@ -38,7 +38,11 @@ context.renderJob({ state: 'idle', recovery: {
 } });
 assert.match(elements['dl-title'].textContent, /Incomplete download: Example — episode.mkv/);
 assert.match(elements['dl-progress'].textContent, /Resume this download/);
-assert.ok(!elements['btn-recover'].hidden && !elements['btn-dismiss'].hidden);
+assert.ok(!elements['btn-recover'].hidden && !elements['btn-cancel-recovery'].hidden);
 context.renderJob(job);
-assert.ok(elements['btn-recover'].hidden && elements['btn-dismiss'].hidden);
+assert.ok(elements['btn-recover'].hidden && elements['btn-cancel-recovery'].hidden);
+context.renderJob({ state: 'cancelled', message: 'Could not verify the partial download.' });
+assert.match(elements['dl-progress'].textContent, /Could not verify/);
+context.renderJob({ state: 'cancelled' });
+assert.equal(elements['dl-progress'].textContent, '');
 console.log('Finalization and recovery UI checks passed');

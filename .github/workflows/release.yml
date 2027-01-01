@@ -40,6 +40,7 @@ jobs:
           docker compose --env-file example.env config --quiet
           node tests/access_ui.js
           node tests/finalizing_ui.js
+          node tests/reliability_ui.js
       - name: Run Rust and integration tests
         run: |
           docker build -f tests/Dockerfile -t saverr-tests .

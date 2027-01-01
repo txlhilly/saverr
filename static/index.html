@@ -88,12 +88,13 @@
     </div>
   </section>
 
+  <div id="dl-connection" class="status" role="status" hidden></div>
   <section id="dl" class="card dl" hidden aria-live="polite">
     <div id="dl-title" class="dl-title"></div>
     <div id="dl-progress" class="dl-progress"></div>
     <progress id="bar" max="100" value="0" hidden></progress>
     <div class="row end">
-      <button id="btn-dismiss" type="button" hidden>Dismiss</button>
+      <button id="btn-cancel-recovery" type="button" hidden>Cancel</button>
       <button id="btn-recover" type="button" class="primary" hidden>Resume download</button>
       <button id="btn-pause" type="button" class="primary" hidden>Pause</button>
       <button id="btn-cancel" type="button" class="primary" hidden>Cancel</button>
@@ -116,8 +117,7 @@
     </div>
     <div id="link-box" class="link-box" hidden>
       Approve Saverr in the Plex window, then return here.
-      <div><a id="link-url" href="#" target="_blank" rel="noopener noreferrer">Open Plex to sign in</a>
-      <span class="muted">(code <b id="link-code"></b>)</span></div>
+      <div><a id="link-url" href="#" target="_blank" rel="noopener noreferrer">Open Plex to sign in</a></div>
     </div>
     <details>
       <summary>Use a token instead</summary>
@@ -166,7 +166,7 @@
     </details>
     <label class="check"><input id="opt-ssl" type="checkbox"> Use HTTPS to connect to the Plex server</label>
     <label id="opt-insecure-row" class="check" hidden><input id="opt-insecure" type="checkbox"> Allow self-signed certificates (less secure)</label>
-    <label class="check"><input id="opt-log" type="checkbox"> Log errors to a file (saverrLog.txt in the config folder)</label>
+    <label class="check"><input id="opt-log" type="checkbox"> Log errors and download actions to a file (saverrLog.txt in the config folder)</label>
     <label class="check"><input id="opt-resume" type="checkbox"> Resume failed downloads automatically</label>
     <p class="note">Resume the last interrupted download when Saverr starts. After connection retries run out, try once more after 30 seconds. Paused downloads wait for you.</p>
 

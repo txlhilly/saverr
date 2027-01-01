@@ -10,12 +10,12 @@ services:
       # SAVERR_PASSWORD_FILE: "${SAVERR_PASSWORD_FILE:-}"
       # RUST_LOG: debug
     volumes:
-      - ./config:/config
-      - "${DL_DIR:?Set DL_DIR in .env}:/downloads"
-      # Optional media mounts. Define variables in .env.
-      # - ${DL_DIR_MOVIES:?Set DL_DIR_MOVIES in .env}:/downloads/movies
-      # - ${DL_DIR_TVSHOWS:?Set DL_DIR_TVSHOWS in .env}:/downloads/tv-shows
-      # - ${DL_DIR_ARTISTS:?Set DL_DIR_ARTISTS in .env}:/downloads/albums
+      - /path/to/config:/config
+      - /path/to/downloads:/downloads
+      # Optional media mounts. See README.md for details.
+      # - /path/to/movies:/downloads/movies
+      # - /path/to/tv-shows:/downloads/tv-shows
+      # - /path/to/albums:/downloads/albums
     ports:
       - "9393:9393"
     restart: unless-stopped

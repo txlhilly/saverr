@@ -34,26 +34,39 @@ Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from 
 
 ## Requirements
 
-- Docker with Compose (AMD64 or ARM64). Tested on RaspbianOS and Ubuntu 24.04 LTS.
+- Docker with Docker Compose
 - Access to a local or shared Plex Media Server
 - Writable storage for configuration and downloads
 
 ## Quick start
 
-Saverr runs from [GitHub Container Registry](https://github.com/txlhilly/saverr/pkgs/container/saverr). For a fresh install, download the two configuration files from [v0.2.0](https://github.com/txlhilly/saverr/releases/tag/v0.2.0) with `curl`.
+Saverr runs from [GitHub Container Registry](https://github.com/txlhilly/saverr/pkgs/container/saverr). For a fresh install, download the sample files from the [public repository](https://github.com/txlhilly/saverr).
 
 ```sh
-mkdir -p saverr/config && cd saverr
-base=https://raw.githubusercontent.com/txlhilly/saverr/v0.2.0
+mkdir -p saverr && cd saverr
+base=https://raw.githubusercontent.com/txlhilly/saverr/main
 curl -fsSLO "$base/docker-compose.yml"
 curl -fsSL "$base/example.env" -o .env
+mkdir -p config downloads
+id -u
+id -g
 ```
 
-Set `DOWNLOAD_DIR` in `.env` to a new or existing host folder. Check `PUID` and `PGID` if your user differs from `1000:1000`. Start Saverr from the same directory.
+Edit `docker-compose.yml` before starting Saverr. Replace the two `/path/to/...` examples with writable host paths. For the folders created above, use
+
+```yaml
+    volumes:
+      - ./config:/config
+      - ./downloads:/downloads
+```
+
+Keep the container paths on the right unchanged. If your user or group ID differs from `1000`, set `PUID` and `PGID` in `.env` to the respective values printed above. Create any custom host directories before starting Compose so Docker doesn’t create them as root.
 
 ```sh
+docker compose config --quiet
 docker compose pull
 docker compose up -d
+docker compose ps
 ```
 
 Open [localhost:9393](http://localhost:9393) or use your server’s local IP on port `9393`. If you didn't define `SAVERR_USER` / `SAVERR_PASSWORD` then create a Saverr account with a password of at least 12 characters. **Settings** opens automatically when Plex is unconfigured.
@@ -74,7 +87,7 @@ Select **Test connection**. Once connected, close Settings, search for a title a
 
 ## Download locations
 
-Compose mounts the host folder specified by `DOWNLOAD_DIR` in `.env` at `/downloads` inside Saverr. With the supplied `downloads/` setting, the host layout looks like this.
+The host folder mounted at `/downloads` contains the following folders by default.
 
 ```text
 downloads/
@@ -94,26 +107,24 @@ downloads/
 **Single episodes and tracks** go directly into `tv-shows/` and `albums/`. **Bulk downloads** use the nested show and artist folders.
 
 - **Change folder location** under **Settings → Folders per media type**. Enter `films` for `/downloads/films`, enter `/downloads` for the root, or clear the field to restore the default. Click **Save folders**.
-- **Use separate host folders** by uncommenting the matching variable in `.env` and volume in [docker-compose.yml](docker-compose.yml). Set the variable to an existing host folder and leave that media type’s folder at its default in Settings. Partial files stay under `DOWNLOAD_DIR/incomplete/`.
-- **Resume an interrupted transfer** with **Resume download** after restarting Saverr. **Dismiss** hides the prompt and keeps the partial file. You can also select the same download again. **Cancel** removes the current partial file.
+- **Use separate host folders** by uncommenting the desired mount in [docker-compose.yml](docker-compose.yml). Replace its host path with an existing writable folder. Keep the default folder for that media type in Settings. Partial files stay in `/downloads/incomplete/` inside the container.
+- **Resume an interrupted transfer** with **Resume download** after restarting Saverr. **Cancel** asks for confirmation and deletes the interrupted file and its recovery metadata. Completed files stay in place. Older recovery records may require the original Plex server to identify the file. If Saverr cannot verify the file, it leaves the recovery prompt in place. During preparation, cancellation stops the job before transfer. Finalizing a file cannot be interrupted from the UI.
 - **Settings → Resume failed downloads automatically** is off by default. When enabled, Saverr retries the last interrupted or failed transfer on startup and makes one extra attempt after 30 seconds if connection retries run out with progress saved. Manually paused jobs wait for you.
+
+Saverr logs manual **Resume** and **Cancel** actions in the container logs. Enable **Log errors and download actions to a file** in Settings to also record them in `/config/saverrLog.txt`.
 
 Saverr tracks one request in `./config/download.json`. Starting a different download replaces the prompt. Recovery checks the Plex server and destination, then validates partial files before reusing them. Saverr cleans up partial files older than seven days at startup. A forced stop is logged on the next startup.
 
 ## Configuration
 
-Quick start saves [example.env](example.env) as `.env` alongside [docker-compose.yml](docker-compose.yml). Compose requires a nonempty `DOWNLOAD_DIR`. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
+Set host paths directly under `volumes` in [docker-compose.yml](docker-compose.yml). The settings in [example.env](example.env) are optional. Run `docker compose up -d` after changing paths. Existing files stay in their original location.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
-| `DOWNLOAD_DIR` | `./downloads` | Required host folder for partial and completed files |
-| `DOWNLOAD_DIR_MOVIES` | unset | Optional host folder for `/downloads/movies` |
-| `DOWNLOAD_DIR_TVSHOWS` | unset | Optional host folder for `/downloads/tv-shows` |
-| `DOWNLOAD_DIR_ARTISTS` | unset | Optional host folder for `/downloads/albums` |
 | `PUID` / `PGID` | `1000` / `1000` | User and group that run Saverr |
 | `SAVERR_USER` / `SAVERR_PASSWORD` | unset | Supply both credentials to skip account creation |
 | `SAVERR_USER_FILE` / `SAVERR_PASSWORD_FILE` | unset | Container paths to credential files. Uncomment the matching variables in Compose and use one source per field. See [Docker Compose secrets](https://docs.docker.com/compose/how-tos/use-secrets/). |
-| `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/txlhilly/saverr`. Set `0.2.0` to pin the first release. |
+| `SAVERR_VERSION` | `latest` | Image tag for `ghcr.io/txlhilly/saverr`. Set `0.3.0` to pin this release. |
 
 ## Security
 
@@ -129,6 +140,8 @@ Run `docker compose logs saverr` to review sign-in and setup attempts, sign-outs
 
 ## Updating Saverr
 
+You can keep your existing Compose file and `.env` when updating the image. If you switch to the new sample, copy the existing host paths into the new volume mappings before starting Saverr. Include any separate media mounts. The examples below assume your configuration folder is `./config`.
+
 Review the [release notes](https://github.com/txlhilly/saverr/releases) for configuration changes. Keep `./config`, `.env` and your download folders in place. If you pinned a version, change `SAVERR_VERSION` to the desired image tag first. From the directory containing `docker-compose.yml`, run
 
 ```sh
@@ -138,7 +151,7 @@ docker compose up -d
 
 ## Backup and recovery
 
-Stop Saverr before backing up or restoring `./config`, `.env` and any mounted secrets. Preserve file ownership and permissions. Start Saverr again with `docker compose up -d`.
+Stop Saverr before backing up or restoring `docker-compose.yml`, `./config`, `.env` and any mounted secrets. Preserve file ownership and permissions. Start Saverr again with `docker compose up -d`.
 
 To reset an in-app password, stop Saverr, move `./config/auth.json` to a private backup location, restart and create a new account. Leave `settings.json` in place to retain Plex access.
 
@@ -147,7 +160,8 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 | Symptom | What to check |
 | --- | --- |
 | Sign-in still uses the saved account after editing `.env` | Set both `SAVERR_USER` and `SAVERR_PASSWORD`, then run `docker compose up -d --force-recreate`. Check **Settings → Local network access → Active credentials** or look for `authentication configuration` in the startup log. A saved Docker bypass applies to the matching username. |
-| `Permission denied` on `/config` or `/downloads`, or Saverr keeps restarting | Check `docker compose logs saverr`. Docker may have created missing host folders as root. Make sure `./config` and `./downloads` (or `DOWNLOAD_DIR`) are writable by `PUID:PGID` (default `1000:1000`). For new, empty default folders, run `sudo chown 1000:1000 ./config ./downloads`, then `docker compose up -d`. |
+| `Permission denied` on `/config` or `/downloads`, or Saverr keeps restarting | Check `docker compose logs saverr`. Docker may have created missing host folders as root. Make sure every host folder listed under `volumes` exists and is writable by `PUID:PGID` (default `1000:1000`). Restart with `docker compose up -d`. |
+| Connection to Saverr lost | Three consecutive status checks failed. Saverr keeps checking while the tab is visible and clears the warning automatically when it reconnects. Check the current status before starting another download. |
 | A movie or show is missing | Search from the beginning of the title. Saverr uses Plex’s first-letter index. |
 | A download stays at 100% | After completion, open **Settings → Download diagnostics → Copy report** before starting another job. `sync_ms` measures the wait for disk writes. |
 
