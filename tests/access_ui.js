@@ -1,6 +1,5 @@
 // Run with node tests/access_ui.js. No running server or external packages needed.
 const assert = require('node:assert/strict');
-assert.fail('Issue 14 controlled failure: verify a failing UI test fails the PR check');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const html = fs.readFileSync(require.resolve('../static/index.html'), 'utf8');
