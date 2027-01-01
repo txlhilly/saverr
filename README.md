@@ -165,6 +165,17 @@ To reset an in-app password, stop Saverr, move `./config/auth.json` to a private
 | A movie or show is missing | Search from the beginning of the title. Saverr uses Plex’s first-letter index. |
 | A download stays at 100% | After completion, open **Settings → Download diagnostics → Copy report** before starting another job. `sync_ms` measures the wait for disk writes. |
 
+## Roadmap
+
+These release targets may change. Track progress in [GitHub Issues](https://github.com/txlhilly/saverr/issues). Completed items move to the [release notes](https://github.com/txlhilly/saverr/releases) when they ship.
+
+| Target | Planned changes |
+| --- | --- |
+| [v0.3.1](https://github.com/txlhilly/saverr/issues?q=is%3Aissue+milestone%3Av0.3.1) | Keep resumable files and their metadata together during cleanup, save the selected Plex connection, show accurate progress when sizes are unknown, check dependencies, test pull requests, and isolate development builds. |
+| [v0.4.0](https://github.com/txlhilly/saverr/issues?q=is%3Aissue+milestone%3Av0.4.0) | Speed up artist searches, reduce memory use, fetch album details concurrently, show preparation progress, keep the interface responsive during file checks, and benchmark performance. |
+| [v0.5.0](https://github.com/txlhilly/saverr/issues?q=is%3Aissue+milestone%3Av0.5.0) | Explain Plex errors, warn before replacing an interrupted download, and disconnect an account or server from Settings. |
+| [v0.6.0](https://github.com/txlhilly/saverr/issues?q=is%3Aissue+milestone%3Av0.6.0) | Queue, reorder and remove downloads across restarts while transferring one file at a time. |
+
 ## Known limitations
 
 - Saverr supports one account and one active download job at a time.
