@@ -221,7 +221,11 @@ def main():
     check(0 < size_at_stop < 2_000_000, f"partial holds {size_at_stop} bytes")
     with open(part, "rb") as f:
         check(f.read() == expected("/library/parts/105/1/slow-movie.mkv", 2_000_000)[:size_at_stop], "partial content is a correct prefix of the file")
+    # A long transfer can keep writing data long after its metadata was created.
+    expired = time.time() - 8 * 24 * 3600
+    os.utime(part + ".meta", (expired, expired))
     app = start_app()
+    check(os.path.isfile(part + ".meta"), "recent partial keeps its older metadata on startup")
     check(not req("GET", "/api/auth/session")[1]["setup"], "saved account survives restart")
     check(post("/api/auth/login", credentials)[0] == 200, "saved password works after restart")
     status = req("GET", "/api/download/status")[1]
@@ -300,6 +304,8 @@ def main():
     app.wait(15)
     offset = os.path.getsize(part)
     check(0 < offset < 2000000, "force kill leaves a partial")
+    # Exercise the reverse timestamp order with automatic recovery.
+    os.utime(part, (expired, expired))
     app = start_app()
     j = wait_job()
     check(j["state"] == "completed" and j["timing"]["resumed_at"] == offset,
