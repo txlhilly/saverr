@@ -977,6 +977,11 @@ pub fn cleanup_incomplete(dir: &Path) -> usize {
 }
 
 fn cleanup_incomplete_older_than(dir: &Path, max_age: Duration) -> usize {
+    fn expired(file: &std::fs::Metadata, max_age: Duration) -> bool {
+        file.is_file() && file.modified().ok().and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age >= max_age)
+    }
+
     fn walk(dir: &Dir, max_age: Duration, removed: &mut usize) {
         let Ok(rd) = std::fs::read_dir(&dir.path) else { return };
         for entry in rd.flatten() {
@@ -989,17 +994,25 @@ fn cleanup_incomplete_older_than(dir: &Path, max_age: Duration) -> usize {
                 }
                 continue;
             }
-            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-            if !(name.ends_with(".part") || name.ends_with(".part.meta")) {
-                continue; // never touch files we did not create
+            let Some(name) = p.file_name().and_then(|n| n.to_str()) else { continue };
+            let partner = if name.ends_with(".part") {
+                meta_path(&p)
+            } else if name.ends_with(".part.meta") {
+                p.with_extension("")
+            } else {
+                continue;
+            };
+            if !entry.metadata().is_ok_and(|m| expired(&m, max_age)) {
+                continue;
             }
-            let old = entry
-                .metadata()
-                .and_then(|m| m.modified())
-                .ok()
-                .and_then(|t| t.elapsed().ok())
-                .is_some_and(|age| age >= max_age);
-            if old && std::fs::remove_file(&p).is_ok() {
+            // Keep both files if either is recent. Only a confirmed missing
+            // partner counts as an orphan. Never follow a link or parse its contents.
+            match std::fs::symlink_metadata(partner) {
+                Ok(m) if expired(&m, max_age) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                _ => continue,
+            }
+            if std::fs::remove_file(&p).is_ok() {
                 *removed += 1;
             }
         }
@@ -1621,6 +1634,39 @@ mod tests {
         assert!(sub.join("notes.txt").exists());
         assert!(base.exists(), "the incomplete folder itself is kept");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn cleanup_keeps_mixed_age_pairs_and_expires_lone_files() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&base).unwrap();
+        let old = std::time::SystemTime::now() - ORPHAN_MAX_AGE - Duration::from_secs(60);
+        for name in ["a.part.meta", "b.part", "c.part", "d.part.meta", "notes.txt"] {
+            std::fs::File::create(base.join(name)).unwrap().set_modified(old).unwrap();
+        }
+        std::fs::write(base.join("a.part"), b"recent").unwrap();
+        std::fs::write(base.join("b.part.meta"), b"invalid JSON").unwrap();
+        assert_eq!(cleanup_incomplete(&base), 2);
+        for name in ["a.part", "a.part.meta", "b.part", "b.part.meta", "notes.txt"] {
+            assert!(base.join(name).is_file(), "unexpected removal of {name}");
+        }
+        assert!(!base.join("c.part").exists());
+        assert!(!base.join("d.part.meta").exists());
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cleanup_leaves_symlink_partners_alone() {
+        let base = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+        std::fs::create_dir(&base).unwrap();
+        let part = base.join("movie.part");
+        let meta = meta_path(&part);
+        std::fs::write(&part, b"keep").unwrap();
+        std::os::unix::fs::symlink("missing", &meta).unwrap();
+        assert_eq!(cleanup_incomplete_older_than(&base, Duration::ZERO), 0);
+        assert!(part.is_file() && meta.is_symlink());
+        std::fs::remove_dir_all(base).unwrap();
     }
 
     #[cfg(unix)]
