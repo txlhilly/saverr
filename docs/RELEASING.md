@@ -8,7 +8,7 @@ Open a pull request against `main` to run **Saverr regression**. Drafts are incl
 
 The workflow validates the Cargo version and lockfile, checks Compose, runs the three JavaScript UI suites, then builds the test image and runs the Rust and Python suites with networking disabled. It uses a read-only repository token and does not publish images. Resolve failures before merging. A green check does not merge the pull request.
 
-Use Synology for NAS-specific behavior and live Plex validation. Record the tested commit and results in the pull request. Manual release checks and stable releases reuse the same regression job before building both image platforms.
+The regression job validates both production and development Compose configurations. Use the [development Compose guide](DEVELOPMENT.md) for NAS-specific behavior and live Plex validation on Synology. Record the tested commit and results in the pull request. Manual release checks and stable releases reuse the same regression job before building both image platforms.
 
 ## 1. Put the release files on GitHub
 

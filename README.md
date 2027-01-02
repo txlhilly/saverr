@@ -4,6 +4,8 @@
 
 Saverr is a self-hosted web app that downloads Movies, TV shows, and Audio from a local or remote Plex server.
 
+To test a local source build with separate storage and a dedicated port, see [Development with Docker Compose](docs/DEVELOPMENT.md).
+
 ## Screenshots
 
 <table>
