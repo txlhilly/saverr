@@ -501,7 +501,7 @@ pub struct Pin {
     pub auth_url: String,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Connection {
     pub protocol: String,
     pub address: String,
@@ -615,6 +615,10 @@ impl PlexTv {
             if !str_of(&r, "provides").split(',').any(|p| p.trim() == "server") {
                 continue;
             }
+            let id = str_of(&r, "clientIdentifier");
+            if id.trim().is_empty() {
+                continue; // Discovery needs a stable identity across requests.
+            }
             let connections = r["connections"]
                 .as_array()
                 .map(|cs| {
@@ -643,7 +647,7 @@ impl PlexTv {
                 })
                 .unwrap_or_default();
             out.push(ServerResource {
-                id: str_of(&r, "clientIdentifier"),
+                id,
                 name: str_of(&r, "name"),
                 owned: r["owned"].as_bool().unwrap_or(false),
                 access_token: str_of(&r, "accessToken"),

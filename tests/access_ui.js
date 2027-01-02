@@ -131,6 +131,29 @@ async function open(session, configured = true) {
   await local.elements['local-save'].onclick();
   assert.equal(local.reloads(), 1);
   const { context, elements } = await open({ local: true });
+  // Sorting local connections first must keep the selected server and endpoint together.
+  const distant = { protocol: 'https', host: 'distant.plex.direct:443', address: '192.0.2.1', port: 443, local: false, relay: false };
+  const nearby = { protocol: 'http', host: '127.0.0.1:32400', address: '127.0.0.1', port: 32400, local: true, relay: false };
+  const servers = [
+    { name: 'Plex', id: 'first', connections: [distant] },
+    { name: 'Plex', id: 'second', connections: [distant, nearby] },
+  ];
+  const options = [];
+  context.Option = function (label, value) { this.label = label; this.value = value; };
+  elements['server-select'].add = option => options.push(option);
+  let selection;
+  context.fetch = async (url, init) => {
+    if (url === '/api/servers') return { ok: true, json: async () => ({ servers }) };
+    assert.equal(url, '/api/servers/select');
+    selection = JSON.parse(init.body);
+    return { ok: false, status: 409, json: async () => ({ error: 'Click List Servers again.' }) };
+  };
+  await context.listServers();
+  assert.match(options[0].label, /127\.0\.0\.1:32400/);
+  elements['server-select'].value = options[0].value;
+  await context.useServer();
+  assert.deepEqual(selection, { id: 'second', connection: nearby });
+  assert.match(elements['server-status'].textContent, /List Servers/);
   assert.ok(!html.includes('id="link-code"'));
   const pin = { id: 5, code: 'TEST-PIN', auth_url: 'https://app.plex.tv/auth#?code=TEST-PIN' };
   let poll;
