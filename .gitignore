@@ -4,5 +4,6 @@
 /downloads/*
 !/downloads/.gitkeep
 .env
+.env.dev
 /secrets
 *.ffs_db

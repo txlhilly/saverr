@@ -43,6 +43,9 @@ jobs:
       - name: Validate Compose configuration
         run: |
           docker compose --env-file example.env config --quiet
+          DEV_CONFIG_DIR="$RUNNER_TEMP/saverr-dev/config" \
+          DEV_DOWNLOAD_DIR="$RUNNER_TEMP/saverr-dev/downloads" \
+            docker compose -p saverr-dev --env-file example.dev.env -f docker-compose.dev.yml config --quiet
       - name: Run web interface tests
         run: |
           node tests/access_ui.js
